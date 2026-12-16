@@ -29,7 +29,7 @@ Benchmark results, all real and unedited K2 responses with response IDs, reasoni
 - **0/3 naive grasps hold; 3/3 K2 repairs hold in MuJoCo.**
 - Tool: K2 moved the grasp 4.5 cm onto the centre of mass. It tilts 1.1° instead of tumbling.
 - Beaker: K2 cut the grip force from 35 N to 12 N. The peak finger force is 6.2 N against the 12 N limit, and the beaker still lifts 15 cm.
-- Accepted calls took 28–51 s. Five earlier replies hit the 8,000-token cap without `finish_reason: "stop"`. They were rejected, retried and are shown on the page.
+- Accepted calls took 28–51 s. Five earlier replies hit the 8,000-token cap without `finish_reason: "stop"` and were rejected and retried (full raw logs in `data/griplab_runs.json`).
 
 ## 3. Why it matters and how to run it
 
