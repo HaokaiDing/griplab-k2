@@ -302,39 +302,120 @@ function initCompare() {
 }
 
 /* ------------------------------------------------------------------ loop diagram */
+const LOOP_ICONS = [
+  '<path d="M12 2.8 20 7.3v9.4l-8 4.5-8-4.5V7.3z"/><path d="M4 7.3l8 4.5 8-4.5M12 11.8v9.4"/>',
+  '<path d="M2.5 12h3.2l2.1-5.2 3.4 10.6 3.2-8.6 1.9 3.2h5.2"/>',
+  '<path d="M10.5 3.2l1.8 5.1 5.1 1.8-5.1 1.8-1.8 5.1-1.8-5.1-5.1-1.8 5.1-1.8z"/><path d="M18 14.2l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>',
+  '<path d="M12 2.8l7.5 3v5.6c0 4.6-3.2 8.4-7.5 9.9-4.3-1.5-7.5-5.3-7.5-9.9V5.8z"/><path d="M8.6 12.1l2.4 2.4 4.6-4.8"/>',
+];
+const icon = (i) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${LOOP_ICONS[i]}</svg>`;
 function initLoop() {
+  const FAST = ['#16803C', '#3DD17F'], SLOW = ['#0071E3', '#5AAEFF'];
+  // Each node takes the colour of the arc that leads into it: physics (fast) on the left/top, K2 (slow) on the right/bottom.
   const S = [
-    { t: 'Simulate', s: 'MuJoCo', p: 'MuJoCo steps the arm, gripper and object 500 times a second.', spec: [['500 Hz', 'physics rate'], ['6-DoF', 'robot arm']] },
-    { t: 'Diagnose', s: 'Telemetry', p: 'Contact force, tilt and slip pinpoint exactly how the grasp failed.', spec: [['4', 'failure checks'], ['Live', 'contact forces']] },
-    { t: 'Synthesize', s: 'K2 Horizon', p: 'K2 Horizon reasons about the physical cause and returns a better grasp.', spec: [['5', 'grasp parameters'], [`~${latMean.toFixed(0)} s`, 'per repair']] },
-    { t: 'Verify', s: 'Same physics', p: 'The new grasp re-runs in the same simulation — only a hold counts.', spec: [[`${nRepaired}/${nCases}`, 'repairs hold'], ['100%', 'verified in sim']] },
+    { t: 'Simulate', s: 'MuJoCo', c: FAST, lp: ['fast', 'Fast loop', 'one physics step every 2 ms'], p: 'MuJoCo steps the arm, gripper and object 500 times a second.', spec: [['500 Hz', 'physics rate'], ['6-DoF', 'robot arm']] },
+    { t: 'Diagnose', s: 'Telemetry', c: FAST, lp: ['fast', 'Fast loop', 'contact checks on every step'], p: 'Contact force, tilt and slip pinpoint exactly how the grasp failed.', spec: [['4', 'failure checks'], ['Live', 'contact forces']] },
+    { t: 'Synthesize', s: 'K2 Horizon', c: SLOW, lp: ['slow', 'Slow loop', 'runs only when a grasp fails'], p: 'K2 Horizon reasons about the physical cause and returns a better grasp.', spec: [['5', 'grasp parameters'], [`~${latMean.toFixed(0)} s`, 'per repair']] },
+    { t: 'Verify', s: 'Same physics', c: SLOW, lp: ['slow', 'Slow loop', 'hands back to physics'], p: 'The new grasp re-runs in the same simulation — only a hold counts.', spec: [[`${nRepaired}/${nCases}`, 'repairs hold'], ['100%', 'verified in sim']] },
   ];
-  const pos = [[160, 120], [440, 120], [440, 360], [160, 360]];
-  $('#loop-svg').innerHTML = `<svg viewBox="0 0 600 480" role="img" aria-label="GripLab closed loop">
-    <defs><marker id="ah" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#86868B"/></marker></defs>
-    <path id="loop-path" d="M160,120 L440,120 L440,360 L160,360 Z" fill="none" stroke="#D2D2D7" stroke-width="2" stroke-dasharray="6 7"/>
-    <path d="M300,120 l1,0" stroke="#86868B" marker-end="url(#ah)"/><path d="M440,240 l0,1" stroke="#86868B" marker-end="url(#ah)"/><path d="M300,360 l-1,0" stroke="#86868B" marker-end="url(#ah)"/><path d="M160,240 l0,-1" stroke="#86868B" marker-end="url(#ah)"/>
-    <text x="300" y="232" text-anchor="middle" font-size="15" font-weight="600" fill="#1D1D1F">closed loop</text>
-    <text x="300" y="254" text-anchor="middle" font-size="12" fill="#6E6E73">500 Hz physics · ~${latMean.toFixed(0)} s reasoning</text>
-    ${S.map((s, i) => { const [x, y] = pos[i];
-      return `<g class="lnode" data-i="${i}" tabindex="0" role="button" aria-label="${esc(s.t)}"><rect x="${x - 108}" y="${y - 46}" width="216" height="92" rx="22" fill="#fff" stroke="#D2D2D7" stroke-width="1.5"/>
-      <text x="${x}" y="${y - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="#0071E3">${i + 1} · ${esc(s.s.toUpperCase())}</text>
-      <text x="${x}" y="${y + 18}" text-anchor="middle" font-size="22" font-weight="600" fill="#1D1D1F">${esc(s.t)}</text></g>`; }).join('')}
-    <circle id="loop-dot" r="7" fill="#0071E3" stroke="#fff" stroke-width="3" pointer-events="none"/></svg>`;
-  const det = $('#loop-detail'); let sel = 0, auto = true;
-  const show = (i) => {
-    sel = i; const s = S[i];
-    $$('.lnode').forEach((g, j) => { const r = $('rect', g); r.setAttribute('fill', j === i ? '#1D1D1F' : '#fff'); r.setAttribute('stroke', j === i ? '#1D1D1F' : '#D2D2D7');
-      $$('text', g).forEach((t, k) => t.setAttribute('fill', j === i ? (k === 0 ? '#4BA3FF' : '#fff') : (k === 0 ? '#0071E3' : '#1D1D1F'))); });
-    det.innerHTML = `<div class="loop-tabs">${S.map((x, j) => `<button class="chip${j === i ? ' on' : ''}" data-i="${j}">${j + 1}</button>`).join('')}</div><div class="step">Step ${i + 1} of 4 · ${esc(s.s)}</div><h3>${esc(s.t)}</h3><p>${esc(s.p)}</p><div class="spec">${s.spec.map(([a, b]) => `<div><b>${esc(a)}</b>${esc(b)}</div>`).join('')}</div>`;
-    $$('.loop-tabs .chip', det).forEach((b) => b.addEventListener('click', () => { auto = false; show(+b.dataset.i); }));
+  const root = $('#loop-orbit');
+  root.innerHTML = `<svg class="orbit-svg" aria-hidden="true"><defs>
+      <linearGradient id="og-fast" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#3E6E5C"/><stop offset=".45" stop-color="#16803C"/><stop offset="1" stop-color="#2FB26A"/></linearGradient>
+      <linearGradient id="og-slow" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#3D9BFF"/><stop offset=".55" stop-color="#0071E3"/><stop offset="1" stop-color="#2F6FD0"/></linearGradient>
+      <filter id="og-glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><radialGradient id="og-halo"><stop offset="0" stop-color="currentColor" stop-opacity=".55"/><stop offset=".4" stop-color="currentColor" stop-opacity=".18"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient></defs>
+      <path class="o-rail"/><path class="o-arc" stroke="url(#og-fast)"/><path class="o-arc" stroke="url(#og-slow)"/><g class="o-chevs"></g>
+      <g class="o-comet"><circle class="o-halo" r="24" fill="url(#og-halo)"/><g filter="url(#og-glow)"><path class="o-tail" stroke-opacity=".16"/><path class="o-tail" stroke-opacity=".34"/><path class="o-tail" stroke-opacity=".8"/>
+      <circle class="o-head" r="5.2"/></g><circle class="o-core" r="1.9" fill="#fff"/></g></svg>
+    ${S.map((s, i) => `<button class="onode" type="button" data-i="${i}" aria-pressed="false" aria-label="Step ${i + 1}: ${esc(s.t)}" style="--ac:${s.c[0]};--ac2:${s.c[1]}"><span class="on-ic">${icon(i)}</span><span class="on-tx"><small>${i + 1} · ${esc(s.s)}</small><b>${esc(s.t)}</b></span></button>`).join('')}
+    <div class="ocore" role="img" aria-label="One loop, two speeds: a fast 500 Hz physics loop and a slow K2 reasoning loop">
+      <div class="oc-side fast"><span class="oc-dot fast"></span><span><small>Fast loop</small><b>500 Hz physics</b></span></div>
+      <span class="oc-swap"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13"/></svg></span>
+      <div class="oc-side slow"><span class="oc-dot slow"></span><span><small>Slow loop</small><b>K2 reasoning</b></span></div>
+    </div>`;
+  const svg = $('svg', root), rail = $('.o-rail', svg), [arcF, arcS] = $$('.o-arc', svg), chevs = $('.o-chevs', svg);
+  const tails = $$('.o-tail', svg), halo = $('.o-halo', svg), head = $('.o-head', svg), core = $('.o-core', svg), comet = $('.o-comet', svg);
+  const nodes = $$('.onode', root), gF = $('#og-fast'), gS = $('#og-slow');
+  const det = $('#loop-detail');
+  det.innerHTML = `<div class="ld-prog" role="tablist" aria-label="Loop steps">${S.map((s, j) => `<button role="tab" data-i="${j}" style="--bc:${s.c[0]}"><i></i><span>${j + 1} ${esc(s.t)}</span></button>`).join('')}</div><div class="ld-body"></div>`;
+  const tabs = $$('.ld-prog button', det), body = $('.ld-body', det);
+  let sel = -1, auto = true, idle = 0, G = null;
+  const show = (i, ping) => {
+    if (i === sel) return; sel = i; const s = S[i];
+    nodes.forEach((n, j) => { n.classList.toggle('on', j === i); n.setAttribute('aria-pressed', j === i); });
+    if (ping && !REDUCED) { const n = nodes[i]; n.classList.remove('ping'); void n.offsetWidth; n.classList.add('ping'); }
+    tabs.forEach((b, j) => { b.classList.toggle('on', j === i); b.setAttribute('aria-selected', j === i); if (!auto || REDUCED) b.style.setProperty('--f', j === i ? 1 : 0); });
+    det.style.setProperty('--ac', s.c[0]); det.style.setProperty('--ac2', s.c[1]);
+    body.innerHTML = `<div class="ld-head"><span class="ld-ic">${icon(i)}</span><div><div class="step">Step ${i + 1} of 4 · ${esc(s.s)}</div><h3>${esc(s.t)}</h3></div></div><p>${esc(s.p)}</p><div class="ld-flow"><div><span>Loop</span><b><i class="sdot ${s.lp[0]}"></i>${esc(s.lp[1])}<em>${esc(s.lp[2])}</em></b></div><div><span>Next</span><button type="button" data-next="${(i + 1) % 4}">${icon((i + 1) % 4)}${esc(S[(i + 1) % 4].t)}<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5 10.5 8 6 12.5"/></svg></button></div></div><div class="spec">${s.spec.map(([a, b]) => `<div><b>${esc(a)}</b>${esc(b)}</div>`).join('')}</div>`;
+    $('[data-next]', body).addEventListener('click', (e) => pick(+e.currentTarget.dataset.next));
+    body.style.animation = 'none'; void body.offsetWidth; body.style.animation = '';
   };
-  $$('.lnode').forEach((g) => { g.addEventListener('click', () => { auto = false; show(+g.dataset.i); }); g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); auto = false; show(+g.dataset.i); } }); });
-  show(0);
-  const path = $('#loop-path'), dot = $('#loop-dot'), L = path.getTotalLength(), t0 = performance.now();
-  const anim = (now) => { const u = (Math.max(0, now - t0) / 9000) % 1; const p = path.getPointAtLength(u * L); dot.setAttribute('cx', p.x); dot.setAttribute('cy', p.y);
-    const seg = clamp(Math.floor(u * 4), 0, 3); if (auto && seg !== sel) show(seg); requestAnimationFrame(anim); };
-  if (!REDUCED) requestAnimationFrame(anim); else { const p = path.getPointAtLength(0); dot.setAttribute('cx', p.x); dot.setAttribute('cy', p.y); }
+  const pick = (i) => { auto = false; idle = performance.now(); tabs.forEach((b, j) => b.style.setProperty('--f', j === i ? 1 : 0)); show(i, true); };
+  nodes.forEach((n) => n.addEventListener('click', () => pick(+n.dataset.i)));
+  tabs.forEach((b) => b.addEventListener('click', () => pick(+b.dataset.i)));
+
+  // Geometry: a rounded-rectangle orbit whose four 45° corner points carry the step cards.
+  const layout = () => {
+    const W = root.clientWidth, H = root.clientHeight; if (!W || !H) return;
+    const compact = W < 540; root.classList.toggle('compact', compact);
+    const cw = compact ? Math.min(160, W * 0.47) : Math.min(212, W * 0.35), ch = compact ? 56 : 70, pad = compact ? 2 : 8;
+    const cx = cw / 2 + pad, cy = ch / 2 + pad, K = 1 - Math.SQRT1_2;
+    let r = Math.min(W, H) * (compact ? 0.27 : 0.3);
+    r = Math.min(r, (cx - 4) / K, (cy - 4) / K * 3);
+    const x0 = cx - r * K, x1 = W - x0, y0 = Math.max(4, cy - r * K), y1 = H - y0;
+    r = Math.min(r, (x1 - x0) / 2, (y1 - y0) / 2);
+    const P = [[x0 + r * K, y0 + r * K], [x1 - r * K, y0 + r * K], [x1 - r * K, y1 - r * K], [x0 + r * K, y1 - r * K]];
+    const A = (x, y) => `A${r},${r} 0 0 1 ${x.toFixed(2)},${y.toFixed(2)}`, L = (x, y) => `L${x.toFixed(2)},${y.toFixed(2)}`, M = (p) => `M${p[0].toFixed(2)},${p[1].toFixed(2)}`;
+    const top = `${A(x0 + r, y0)}${L(x1 - r, y0)}${A(...P[1])}`, right = `${A(x1, y0 + r)}${L(x1, y1 - r)}${A(...P[2])}`;
+    const bottom = `${A(x1 - r, y1)}${L(x0 + r, y1)}${A(...P[3])}`, left = `${A(x0, y1 - r)}${L(x0, y0 + r)}${A(...P[0])}`;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    rail.setAttribute('d', M(P[0]) + top + right + bottom + left); rail.setAttribute('stroke-width', compact ? 9 : 12);
+    arcF.setAttribute('d', M(P[3]) + left + top); arcS.setAttribute('d', M(P[1]) + right + bottom);
+    [['x1', x0], ['y1', y1], ['x2', x1], ['y2', y0]].forEach(([k, v]) => gF.setAttribute(k, v));
+    [['x1', x1], ['y1', y0], ['x2', x0], ['y2', y1]].forEach(([k, v]) => gS.setAttribute(k, v));
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, sz = compact ? 3.2 : 4;
+    chevs.innerHTML = [[mx, y0, 0, FAST], [x1, my, 90, SLOW], [mx, y1, 180, SLOW], [x0, my, 270, FAST]].map(([x, y, a, c]) =>
+      `<path class="o-chev" stroke="${c[0]}" transform="translate(${x.toFixed(2)},${y.toFixed(2)}) rotate(${a})" d="M${-sz * 0.6},${-sz} L${sz * 0.5},0 L${-sz * 0.6},${sz}"/>`).join('');
+    nodes.forEach((n, i) => { n.style.left = `${P[i][0]}px`; n.style.top = `${P[i][1]}px`; n.style.setProperty('--cw', `${cw}px`); n.style.setProperty('--ch', `${ch}px`); });
+    const e = Math.PI * r / 4, a = 2 * e + (x1 - x0 - 2 * r), b = 2 * e + (y1 - y0 - 2 * r);
+    G = { path: rail, len: rail.getTotalLength(), a, b, at: [0, a, a + b, 2 * a + b], tail: compact ? 70 : 120 };
+  };
+  layout();
+  new ResizeObserver(() => { layout(); draw(lastU); }).observe(root);
+
+  // Two speeds: the comet sweeps the physics half quickly and crawls through the K2 half.
+  const PERIOD = 11000, WARP = 0.55;
+  let lastU = 0.02;
+  const posAt = (u) => { const { len, a, b } = G, c = (a - b) / 2; const w = u + WARP / (2 * Math.PI) * Math.sin(2 * Math.PI * u); return (((c + w * len) % len) + len) % len; };
+  const draw = (u) => {
+    if (!G) return; const { path, len, at, tail } = G, s = posAt(u);
+    const fast = s >= at[3] || s < at[1], col = fast ? FAST : SLOW;
+    const pts = []; const N = 22;
+    for (let k = 0; k <= N; k++) { const q = path.getPointAtLength(((s - tail * (1 - k / N)) % len + len) % len); pts.push(`${q.x.toFixed(1)},${q.y.toFixed(1)}`); }
+    const seg = (from) => 'M' + pts.slice(Math.round(from * N)).join('L');
+    [[0, 8], [0.4, 5], [0.72, 3.2]].forEach(([f, w], k) => { tails[k].setAttribute('d', seg(f)); tails[k].setAttribute('stroke-width', w); tails[k].setAttribute('stroke', col[0]); });
+    const h = path.getPointAtLength(s);
+    halo.setAttribute('cx', h.x); halo.setAttribute('cy', h.y); comet.style.color = col[1];
+    head.setAttribute('cx', h.x); head.setAttribute('cy', h.y); head.setAttribute('fill', col[0]);
+    core.setAttribute('cx', h.x); core.setAttribute('cy', h.y);
+    let cur = 0; for (let k = 0; k < 4; k++) if (s >= at[k]) cur = k;
+    if (auto) {
+      const next = cur === 3 ? len : at[cur + 1], f = (s - at[cur]) / Math.max(1, next - at[cur]);
+      tabs.forEach((bt, j) => bt.style.setProperty('--f', j === cur ? f.toFixed(3) : 0));
+      if (cur !== sel) show(cur, sel !== -1);
+    }
+  };
+  let visible = true;
+  new IntersectionObserver((es) => { visible = es[0].isIntersecting; }).observe(root);
+  if (REDUCED) { show(0); draw(lastU); tails.forEach((t) => t.remove()); }
+  else {
+    const t0 = performance.now();
+    const anim = (now) => {
+      if (!auto && now - idle > 14000) auto = true;
+      if (visible) { lastU = ((now - t0) / PERIOD) % 1; draw(lastU); }
+      requestAnimationFrame(anim);
+    };
+    show(0); requestAnimationFrame(anim);
+  }
   $('#speed-k2').textContent = `${latMin.toFixed(0)}–${latMax.toFixed(0)} s`;
 }
 
