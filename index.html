@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light">
 <title>GripLab — Transfer fails. K2 repairs it in real MuJoCo.</title>
-<meta name="description" content="GripLab: a real I2RT YAM 6-DoF arm in MuJoCo WebAssembly. Transferred grasps fail in real rigid-body physics; K2 Horizon reads the mjData telemetry and repairs them, verified by re-running mj_step.">
+<meta name="description" content="GripLab: a real 6-DoF robot arm in live MuJoCo physics, right in your browser. When a transferred grasp fails, K2 Horizon finds the physical cause and repairs it.">
 <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
 <link rel="modulepreload" href="vendor/three/three.module.js">
 <style>
@@ -182,7 +182,7 @@ section{position:relative}
 .status.fail{background:var(--red-bg);color:var(--red)}
 .status.pass{background:var(--green-bg);color:var(--green)}
 .fcodes{display:flex;gap:6px;flex-wrap:wrap;margin-top:14px;min-height:24px}
-.fcodes span{font-family:var(--mono);font-size:11px;padding:3px 8px;border-radius:7px;background:var(--red-bg);color:var(--red);letter-spacing:0}
+.fcodes span{font-size:12px;font-weight:500;padding:4px 10px;border-radius:999px;background:var(--red-bg);color:var(--red);letter-spacing:0}
 .fcodes span.ok{background:var(--green-bg);color:var(--green)}
 .gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px;margin-top:18px}
 .gauge .gk{display:flex;justify-content:space-between;font-size:12px;color:var(--ink2);gap:6px}
@@ -358,6 +358,13 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .attempts{display:flex;flex-direction:column;gap:6px;margin-top:14px}
 .attempts div{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--ink2);flex-wrap:wrap}
 .mjcf pre{max-height:260px}
+.why{display:grid;gap:12px;width:100%;max-width:820px}
+.why > div{display:grid;grid-template-columns:130px 170px minmax(0,1fr);gap:18px;align-items:center;background:var(--band);border-radius:18px;padding:18px 22px;font-size:15px;text-align:left}
+.why b{letter-spacing:-.02em}
+.why .fx{color:var(--ink2)}
+.k2dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:1px;background:var(--ink3)}
+.k2dot.on{background:#30C15A;box-shadow:0 0 0 3px rgba(48,193,90,.18)}
+.k2-status.quiet{display:flex;align-items:center;justify-content:center;margin-top:14px}
 .chart{width:100%;max-width:820px;height:auto}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;width:100%;max-width:820px}
 .stats div{background:var(--band);border-radius:18px;padding:16px;min-width:0}
@@ -375,6 +382,7 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   .mini-cases div b{margin:0}
   .engine{display:none}
   .phase span{font-size:11px;padding:4px 8px}
+  .why > div{grid-template-columns:1fr;gap:6px;padding:14px 16px}
 }
 </style>
 </head>
@@ -393,8 +401,8 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <!-- 1. HERO -->
 <section class="hero" aria-labelledby="hero-h">
   <p class="eyebrow">GripLab · MuJoCo × K2 Horizon</p>
-  <h1 class="display" id="hero-h">Transfer fails.<br><span id="hero-tail">K2 repairs it in real physics.</span></h1>
-  <p class="lede">A real I2RT YAM 6-DoF arm running in <b>MuJoCo WebAssembly inside this tab</b> — every joint angle, finger stroke, contact force, slip and tumble below comes from <code style="font-family:var(--mono);font-size:.9em">mj_step</code>. When a transferred grasp fails, <b>K2 Horizon reads the mjData telemetry, diagnoses the physics and returns new grasp parameters</b>, which are re-run in the same simulator before anything counts.</p>
+  <h1 class="display" id="hero-h">Transfer fails.<br>K2 repairs it in real physics.</h1>
+  <p class="lede">A real 6-DoF robot arm, simulated live in your browser. <b>When a grasp fails, K2 Horizon finds the physical cause and fixes it.</b></p>
 
   <div class="stage" id="hero-stage">
     <div class="stage-top">
@@ -407,13 +415,12 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     </div>
     <div class="canvas-box" id="hero-box">
       <canvas aria-label="Live MuJoCo simulation of the YAM arm"></canvas>
-      <div class="loading"><span class="spin"></span><span class="ltext">Loading MuJoCo WebAssembly…</span></div>
+      <div class="loading"><span class="spin"></span><span class="ltext">Loading physics…</span></div>
       <div class="cv-ui">
         <div class="phase"></div>
         <div class="verdict"><b></b><small></small></div>
         <div class="cam-ctl"><button class="icon-btn" data-reset aria-label="Reset camera">⟲</button></div>
       </div>
-      <div class="engine"></div>
     </div>
     <div class="stage-bar">
       <div class="sub" id="hero-sub" style="font-size:14px;color:var(--ink2)"></div>
@@ -422,12 +429,12 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
         <button class="tbtn on" id="hero-vec" aria-pressed="true"><span class="sw"></span>Contact Forces</button>
       </div>
     </div>
-    <div class="hud six" id="hero-hud"></div>
+    <div class="hud" id="hero-hud"></div>
     <div class="k2-line" id="hero-k2"></div>
   </div>
   <div class="callout">
     <div><b id="callout-b"></b><span id="callout-s"></span></div>
-    <a class="btn" href="#playground" style="height:40px;font-size:15px">Break one</a>
+    <a class="btn" href="#playground" style="height:40px;font-size:15px">Try it yourself</a>
   </div>
 </section>
 
@@ -435,7 +442,7 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <section class="band sec" id="highlights" aria-labelledby="hl-h">
   <div class="wrap sec-head reveal">
     <h2 class="h2" id="hl-h">Get the highlights.</h2>
-    <a class="link-arrow" href="#compare">See every run <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M10 8l4 4-4 4"/></svg></a>
+    <a class="link-arrow" href="#compare">Compare them <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M10 8l4 4-4 4"/></svg></a>
   </div>
   <div class="car" id="car" tabindex="0" aria-label="Highlights carousel"></div>
   <div class="car-ctl">
@@ -448,20 +455,20 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <!-- 3. COMPARE -->
 <section class="sec" id="compare" aria-labelledby="cmp-h">
   <div class="narrow center reveal">
-    <p class="eyebrow">Benchmark</p>
+    <p class="eyebrow">Compare</p>
     <h2 class="h2" id="cmp-h">Take a closer look.</h2>
-    <p class="lede" style="margin-top:18px">Two MuJoCo simulations side by side, stepping live: the transferred grasp on the left, K2 Horizon's repair on the right. <b>Same robot, same object, same physics — only the five grasp parameters differ.</b></p>
+    <p class="lede" style="margin-top:18px">Same robot. Same object. Same physics. <b>Only the grasp changes.</b></p>
   </div>
   <div class="cmp-chips"><div class="chips" id="cmp-cases" role="tablist" aria-label="Benchmark object"></div></div>
   <div class="wrap duo">
     <div class="duo-pane" id="cmp-a">
-      <div class="duo-h"><div><b>Naive Transfer</b><small class="src"></small></div><span class="status fail">running</span></div>
-      <div class="canvas-box"><canvas aria-label="Naive grasp in MuJoCo"></canvas><div class="loading"><span class="spin"></span><span class="ltext">Loading MuJoCo…</span></div><div class="cv-ui"><div class="verdict"><b></b><small></small></div><div class="cam-ctl"><button class="icon-btn" data-reset aria-label="Reset camera">⟲</button></div></div></div>
+      <div class="duo-h"><div><b>Naive Transfer</b><small class="src"></small></div><span class="status">Running</span></div>
+      <div class="canvas-box"><canvas aria-label="Naive grasp in MuJoCo"></canvas><div class="loading"><span class="spin"></span><span class="ltext">Loading physics…</span></div><div class="cv-ui"><div class="verdict"><b></b><small></small></div><div class="cam-ctl"><button class="icon-btn" data-reset aria-label="Reset camera">⟲</button></div></div></div>
       <div class="duo-foot"></div>
     </div>
     <div class="duo-pane" id="cmp-b">
-      <div class="duo-h"><div><b style="color:var(--blue)">K2 Horizon Repair</b><small class="src"></small></div><span class="status fail">running</span></div>
-      <div class="canvas-box"><canvas aria-label="K2-repaired grasp in MuJoCo"></canvas><div class="loading"><span class="spin"></span><span class="ltext">Loading MuJoCo…</span></div><div class="cv-ui"><div class="verdict"><b></b><small></small></div><div class="cam-ctl"><button class="icon-btn" data-reset aria-label="Reset camera">⟲</button></div></div></div>
+      <div class="duo-h"><div><b style="color:var(--blue)">K2 Horizon Repair</b><small class="src"></small></div><span class="status">Running</span></div>
+      <div class="canvas-box"><canvas aria-label="K2-repaired grasp in MuJoCo"></canvas><div class="loading"><span class="spin"></span><span class="ltext">Loading physics…</span></div><div class="cv-ui"><div class="verdict"><b></b><small></small></div><div class="cam-ctl"><button class="icon-btn" data-reset aria-label="Reset camera">⟲</button></div></div></div>
       <div class="duo-foot"></div>
     </div>
   </div>
@@ -473,17 +480,17 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <!-- 4. LOOP -->
 <section class="band sec" id="loop" aria-labelledby="loop-h">
   <div class="narrow center reveal">
-    <p class="eyebrow">Architecture</p>
+    <p class="eyebrow">How it works</p>
     <h2 class="h2" id="loop-h">One loop. Two speeds.</h2>
-    <p class="lede" style="margin-top:18px">MuJoCo steps at 500&nbsp;Hz. K2 thinks only when the physics says something broke. <b>Nothing K2 proposes counts until the same MuJoCo simulation re-runs it and the grasp holds.</b></p>
+    <p class="lede" style="margin-top:18px">Physics runs at 500&nbsp;Hz. K2 steps in only when something breaks. <b>A fix counts only once it holds.</b></p>
   </div>
   <div class="wrap loop">
     <div class="loop-svg" id="loop-svg"></div>
     <div class="loop-detail" id="loop-detail"></div>
   </div>
   <div class="wrap speeds">
-    <div class="speed"><div class="sl">Fast loop · MuJoCo WebAssembly</div><b>500 Hz</b><p>Rigid-body dynamics with elliptic friction cones: the YAM position servos, the crank gripper's force limit, finger-pad contacts, gravity and inertia. A full grasp episode is ~3,500 <code>mj_step</code> calls.</p></div>
-    <div class="speed"><div class="sl">Slow loop · causal reasoning</div><b id="speed-k2">~ s</b><p id="speed-k2-p">One K2 Horizon call per failure: the mjData telemetry in, a diagnosis plus five bounded grasp parameters out.</p></div>
+    <div class="speed"><div class="sl">Fast loop · MuJoCo</div><b>500 Hz</b><p>Contact, friction, gravity and inertia — simulated live.</p></div>
+    <div class="speed"><div class="sl">Slow loop · K2 Horizon</div><b id="speed-k2">~ s</b><p>One diagnosis per failure, and a better grasp back.</p></div>
   </div>
 </section>
 
@@ -492,7 +499,7 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <div class="narrow center reveal">
     <p class="eyebrow">Playground</p>
     <h2 class="h2" id="pg-h">Break it. Let K2 fix it.</h2>
-    <p class="lede" style="margin-top:18px">Every slider rewrites the object's MJCF — mass, friction, centre of mass, fragility — and recompiles the MuJoCo model in your browser. <b>Make the grasp fail, then ask live K2 Horizon to repair it.</b></p>
+    <p class="lede" style="margin-top:18px">Change the object's weight, grip or balance. <b>Make the grasp fail, then let K2 repair it.</b></p>
   </div>
   <div class="wrap pg">
     <div>
@@ -500,33 +507,31 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
         <div class="stage-top"><div class="chips" id="pg-objs" aria-label="Object"></div></div>
         <div class="canvas-box" id="pg-box">
           <canvas aria-label="Playground MuJoCo simulation"></canvas>
-          <div class="loading"><span class="spin"></span><span class="ltext">Loading MuJoCo…</span></div>
+          <div class="loading"><span class="spin"></span><span class="ltext">Loading physics…</span></div>
           <div class="cv-ui">
             <div class="phase"></div>
             <div class="verdict"><b></b><small></small></div>
             <div class="cam-ctl"><button class="icon-btn" data-reset aria-label="Reset camera">⟲</button></div>
           </div>
-          <div class="engine"></div>
         </div>
         <div class="stage-bar">
           <div class="sub" id="pg-sub" style="font-size:14px;color:var(--ink2)"></div>
           <div class="toggles"><button class="tbtn on" id="pg-vec" aria-pressed="true"><span class="sw"></span>Contact Forces</button></div>
         </div>
-        <div class="hud six" id="pg-hud"></div>
+        <div class="hud" id="pg-hud"></div>
       </div>
       <div class="pg-out" id="pg-out"></div>
     </div>
     <div class="pg-ctl">
       <div class="grp" id="pg-sliders"></div>
       <div class="pg-btns">
-        <button class="btn dark" id="pg-test">Run Naive Grasp in MuJoCo</button>
-        <button class="btn" id="pg-k2">Repair with Live K2 Horizon</button>
-        <button class="btn ghost" id="pg-rec">Re-run Recorded K2 Repair</button>
+        <button class="btn dark" id="pg-test">Run Naive Grasp</button>
+        <button class="btn" id="pg-k2">Repair with K2</button>
+        <button class="btn ghost" id="pg-reset">Reset</button>
       </div>
-      <div id="pg-keywrap"><div class="keybox"><input type="password" id="pg-key" placeholder="K2 API key for the local proxy (memory only)" autocomplete="off" spellcheck="false"></div></div>
-      <div class="k2-status" id="pg-k2-status"></div>
-      <details class="trace mjcf" style="background:#fff;margin-top:16px"><summary>Live object MJCF</summary><pre class="thin-scroll" id="pg-mjcf"></pre></details>
-      <div class="k2-status" style="margin-top:12px"><a href="#" id="pg-reset">Reset to preset</a></div>
+      <div id="pg-keywrap" style="display:none"><div class="keybox"><input type="password" id="pg-key" placeholder="K2 API key" autocomplete="off" spellcheck="false"></div></div>
+      <div class="k2-status quiet" id="pg-k2-status"></div>
+      <details class="trace mjcf" style="background:#fff;margin-top:16px"><summary>View MJCF</summary><pre class="thin-scroll" id="pg-mjcf"></pre></details>
     </div>
   </div>
 </section>
@@ -537,7 +542,7 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <h2 class="h2 center reveal" id="side-h">Side by side.</h2>
     <div class="table-scroll thin-scroll">
     <table class="ctable" id="ctable">
-      <thead><tr><th scope="col"></th><th scope="col">Naive Cross-Gripper Transfer</th><th scope="col" class="k2h">GripLab + K2 Horizon</th></tr></thead>
+      <thead><tr><th scope="col"></th><th scope="col">Naive Transfer</th><th scope="col" class="k2h">GripLab + K2 Horizon</th></tr></thead>
       <tbody></tbody>
     </table>
     </div>
@@ -555,8 +560,8 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   </div>
 </section>
 </main>
-<footer><div class="wrap"><span>GripLab · K2 Horizon Ascent Challenge — Demo Showcase · YAM MJCF © I2RT / mjlab (Apache-2.0) · MuJoCo (Apache-2.0) · three.js (MIT)</span><span id="foot-gen"></span></div></footer>
-<noscript><p style="padding:24px;text-align:center">GripLab runs MuJoCo WebAssembly and needs JavaScript.</p></noscript>
+<footer><div class="wrap"><span>GripLab · Built with MuJoCo and K2 Horizon</span><span>YAM arm © I2RT (Apache-2.0) · MuJoCo (Apache-2.0) · three.js (MIT)</span></div></footer>
+<noscript><p style="padding:24px;text-align:center">GripLab needs JavaScript to run its live physics.</p></noscript>
 <script type="module" src="app/main.mjs"></script>
 </body>
 </html>
