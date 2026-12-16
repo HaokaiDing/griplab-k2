@@ -114,10 +114,15 @@ export class MjViewer {
     this.camera.fov = a >= 1.6 ? 34 : Math.min(72, 2 * Math.atan(ref / a) * 180 / Math.PI); this.camera.updateProjectionMatrix();
   }
   // Build three.js objects for every visual geom of an episode's mjModel.
+  clear() {
+    for (const o of this.geoms) { this.root.remove(o.mesh); if (o.own) o.mesh.geometry.dispose(); o.mesh.material.dispose(); }
+    this.geoms = []; this.ep = null;
+    for (const a of this.arrows) a.visible = false;
+    this.com.visible = false;
+  }
   setEpisode(ep) {
-    this.ep = ep; const { m, mj } = ep;
-    for (const o of this.geoms) { this.root.remove(o.mesh); if (o.own) { o.mesh.geometry.dispose(); } }
-    this.geoms = [];
+    this.clear();
+    this.ep = ep; const { m } = ep;
     const objBody = ep.obody, obj = ep.obj;
     for (let g = 0; g < m.ngeom; g++) {
       const type = m.geom_type[g], grp = m.geom_group[g], body = m.geom_bodyid[g];

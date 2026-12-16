@@ -170,8 +170,7 @@ export class GraspEpisode {
     this.mj = mj; this.obj = obj; this.params = { ...params };
     const { model, xml } = compile(mj, obj, params);
     this.m = model; this.xml = xml;
-    this.d = new mj.MjData(model);
-    this.ik = new mj.MjData(model);
+    try { this.d = new mj.MjData(model); this.ik = new mj.MjData(model); } catch (e) { this.dispose(); throw e; }
     const m = model;
     this.sid = siteId(mj, m, 'grasp_site');
     this.obody = bodyId(mj, m, 'object');
@@ -191,7 +190,12 @@ export class GraspEpisode {
     this.maxForce = { left: 0, right: 0, total: 0 }; this.maxTilt = 0; this.maxTiltPre = 0; this.maxShiftPre = 0;
     this.holdOk = 0; this.phase = 'approach';
   }
-  dispose() { try { this.d.delete(); this.ik.delete(); this.m.delete(); } catch (_) { /* */ } }
+  // Frees the MjData/MjModel exactly once; later calls are no-ops (never double-free).
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const k of ['d', 'ik', 'm']) { const o = this[k]; this[k] = null; try { if (o) o.delete(); } catch (_) { /* already freed */ } }
+  }
 
   objPos() { const a = this.objQadr, q = this.d.qpos; return [q[a], q[a + 1], q[a + 2]]; }
   objQuat() { const a = this.objQadr + 3, q = this.d.qpos; return [q[a], q[a + 1], q[a + 2], q[a + 3]]; }
@@ -266,21 +270,26 @@ export class GraspEpisode {
 
   contacts() {
     const { d, m } = this; let L = 0, R = 0, n = 0, pts = [];
-    for (let i = 0; i < d.ncon; i++) {
-      const c = d.contact.get(i);
-      const g1 = c.geom1, g2 = c.geom2;
-      const o1 = this.objGeoms.has(g1), o2 = this.objGeoms.has(g2);
-      if (o1 || o2) {
-        const other = o1 ? g2 : g1, b = m.geom_bodyid[other];
-        const fn = c.efc_address >= 0 ? d.efc_force[c.efc_address] : 0;
-        const side = this.leftBodies.has(b) ? 'L' : this.rightBodies.has(b) ? 'R' : other === this.tableGeom ? 'T' : 'O';
-        if (side === 'L') L += fn; else if (side === 'R') R += fn;
-        if (side !== 'T') n++;
-        const fr = c.frame, sg = o1 ? -1 : 1; // contact normal points geom1 -> geom2; store it pointing INTO the object
-        pts.push({ side, pos: [c.pos[0], c.pos[1], c.pos[2]], n: [sg * fr[0], sg * fr[1], sg * fr[2]], f: fn });
+    // Every read of d.contact returns a fresh MjContactVec copy on the WASM heap; read it once and free it,
+    // otherwise each episode leaks ~170 MB and the 2 GB heap aborts after a handful of runs.
+    const vec = d.contact;
+    try {
+      for (let i = 0, nc = d.ncon; i < nc; i++) {
+        const c = vec.get(i);
+        const g1 = c.geom1, g2 = c.geom2;
+        const o1 = this.objGeoms.has(g1), o2 = this.objGeoms.has(g2);
+        if (o1 || o2) {
+          const other = o1 ? g2 : g1, b = m.geom_bodyid[other];
+          const fn = c.efc_address >= 0 ? d.efc_force[c.efc_address] : 0;
+          const side = this.leftBodies.has(b) ? 'L' : this.rightBodies.has(b) ? 'R' : other === this.tableGeom ? 'T' : 'O';
+          if (side === 'L') L += fn; else if (side === 'R') R += fn;
+          if (side !== 'T') n++;
+          const fr = c.frame, sg = o1 ? -1 : 1; // contact normal points geom1 -> geom2; store it pointing INTO the object
+          pts.push({ side, pos: [c.pos[0], c.pos[1], c.pos[2]], n: [sg * fr[0], sg * fr[1], sg * fr[2]], f: fn });
+        }
+        c.delete();
       }
-      c.delete();
-    }
+    } finally { vec.delete(); }
     return { L, R, n, pts };
   }
 
@@ -300,6 +309,7 @@ export class GraspEpisode {
   }
 
   step(n = 1) {
+    if (this.disposed) return this.result;
     const { mj, m, d } = this;
     for (let k = 0; k < n && (!this.result || this.freeRun); k++) {
       this.control();
@@ -393,9 +403,129 @@ export class GraspEpisode {
 
 // Headless run: the verdict is the FIRST failure (or success), but physics keeps stepping to the end of the
 // planned trajectory so the telemetry reports the whole episode (e.g. the true peak squeeze force).
+const episodeDone = (ep) => ep.t >= ep.T + 0.2;
 export function runEpisode(mj, obj, params) {
   const ep = new GraspEpisode(mj, obj, params);
   ep.freeRun = true;
-  let guard = 0; while (ep.t < ep.T + 0.2 && guard++ < 20000) ep.step(50);
-  const s = ep.summary(); ep.dispose(); return s;
+  try {
+    let guard = 0; while (!episodeDone(ep) && guard++ < 20000) ep.step(50);
+    return ep.summary();
+  } finally { ep.dispose(); }
+}
+
+// Same episode, stepped in time-boxed chunks that yield to the event loop between chunks, so a browser tab
+// stays responsive. Returns null (and frees the model) as soon as cancelled() turns true.
+export async function runEpisodeAsync(mj, obj, params, { cancelled = () => false, budgetMs = 12, yieldFn } = {}) {
+  if (cancelled()) return null;
+  const now = () => (globalThis.performance ? performance.now() : Date.now());
+  const yld = yieldFn || (() => new Promise((r) => setTimeout(r, 0)));
+  const ep = new GraspEpisode(mj, obj, params);
+  ep.freeRun = true;
+  try {
+    let guard = 0;
+    while (!episodeDone(ep) && guard < 20000) {
+      const t0 = now();
+      while (!episodeDone(ep) && guard++ < 20000 && now() - t0 < budgetMs) ep.step(50);
+      if (!episodeDone(ep)) { await yld(); if (cancelled()) return null; }
+    }
+    return ep.summary();
+  } finally { ep.dispose(); }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Physics-aware grasp repair (used when no live K2 is available). Calibrated against this simulator:
+//   * the grasp holds iff  mu * grip_force_n >= m * (g + lift_accel)   (two fingers, ~grip_force_n/2 each)
+//   * the peak per-finger contact force is <= FINGER_SHARE * grip_force_n
+// ---------------------------------------------------------------------------------------------
+export const G_ACC = 9.81;
+export const FINGER_SHARE = 0.55;
+export const HOLD_RATIO = 1.04;   // measured slip threshold of mu * grip_force_n / (m * (g + a)) in this simulator
+const LIFT_ACCELS = [2.0, 1.5, 1.0, 0.7, 0.5, 0.35, 0.2];
+const clampv = (x, a, b) => Math.min(b, Math.max(a, x));
+const rnd = (x, q) => Math.round(x / q) * q;
+const num = (x, q, d) => +rnd(x, q).toFixed(d);
+
+// Grip-force window for a lift acceleration a: [force that stops slip, force that stays under the limits].
+export function graspWindow(obj, a = 0.2) {
+  const load = obj.mass_kg * (G_ACC + a);
+  const fragileCap = obj.max_safe_force_n / FINGER_SHARE;
+  return { load, minForce: HOLD_RATIO * load / Math.max(1e-6, obj.friction_mu), maxForce: Math.min(GRIP_FORCE_MAX, fragileCap),
+    limitedBy: fragileCap < GRIP_FORCE_MAX ? 'fragile' : 'gripper' };
+}
+
+// Half-length of the object's footprint along x: a CoM beyond it tips the object over on its own.
+export const footprintHalfX = (obj) => (obj.shape === 'tool' ? obj.length_m / 2 : obj.half_width_m);
+
+// Can the object be grasped at all? It must stand on its own, and some grip force must both lift it
+// (at the gentlest lift) and stay under the gripper and fragile limits.
+export function graspFeasibility(obj) {
+  const w = graspWindow(obj, LIFT_ACCELS[LIFT_ACCELS.length - 1]);
+  const stands = Math.abs(obj.com_offset_x_m) < 0.92 * footprintHalfX(obj);
+  const reason = !stands ? 'topples' : w.minForce > w.maxForce ? (w.limitedBy === 'fragile' ? 'fragile' : 'gripper') : null;
+  return { feasible: !reason, reason, minForce: w.minForce, maxForce: w.maxForce, limitedBy: w.limitedBy };
+}
+
+function graspGeometry(obj, naive) {
+  const b = paramBounds(obj);
+  const off = obj.shape === 'tool'
+    ? clampv(obj.com_offset_x_m, -0.08, 0.065)                      // stay on the handle (the narrower steel head starts at +7 cm)
+    : clampv(obj.com_offset_x_m, -0.35 * obj.half_width_m, 0.35 * obj.half_width_m); // keep both plates square on the wall
+  return {
+    grasp_offset_x_m: num(off, 0.001, 3),
+    grasp_height_m: num(clampv(naive.grasp_height_m, b.grasp_height_m[0], b.grasp_height_m[1]), 0.001, 3),
+    pregrasp_opening_m: num(clampv(2 * obj.half_width_m + 0.022, b.pregrasp_opening_m[0], b.pregrasp_opening_m[1]), 0.001, 3),
+  };
+}
+
+// First repair: centre the grip on the CoM, clear the object while descending, pick the fastest lift whose
+// slip/crush window has room, and grip in the middle of that window.
+export function planRepair(obj, naive) {
+  const feas = graspFeasibility(obj);
+  const geo = graspGeometry(obj, naive);
+  const fMax = feas.maxForce;
+  let a = LIFT_ACCELS[LIFT_ACCELS.length - 1], margin = 1;
+  for (const want of [1.3, 1.12, 1.0]) {
+    const hit = LIFT_ACCELS.find((x) => want * graspWindow(obj, x).minForce <= fMax);
+    if (hit !== undefined) { a = hit; margin = want; break; }
+  }
+  const fMin = graspWindow(obj, a).minForce;
+  let F = feas.feasible ? Math.max(margin * fMin, (margin * fMin + fMax) / 2) : fMax;
+  F = Math.max(2, Math.min(rnd(F, 0.5), Math.floor(fMax * 2) / 2));   // 0.5 N steps, never rounded past the cap
+  const params = { ...geo, grip_force_n: F, lift_accel_mps2: num(a, 0.05, 2) };
+  return { params: Object.fromEntries(PARAM_KEYS.map((k) => [k, params[k]])), feasible: feas.feasible, reason: feas.reason,
+    minForce: +graspWindow(obj, a).minForce.toFixed(1), minForceAny: +feas.minForce.toFixed(1), maxForce: +fMax.toFixed(1), limitedBy: feas.limitedBy };
+}
+
+// Next repair after a verified MuJoCo failure, or null when nothing physical is left to change.
+export function refineRepair(obj, params, after, plan) {
+  const p = { ...params }, b = paramBounds(obj), fMax = plan.maxForce;
+  switch (after.failure) {
+    case 'SLIP_DROP': p.grip_force_n = Math.min(fMax, p.grip_force_n * 1.2 + 1); p.lift_accel_mps2 = Math.max(0.2, p.lift_accel_mps2 * 0.6); break;
+    case 'TIP_TUMBLE': p.grasp_offset_x_m = graspGeometry(obj, p).grasp_offset_x_m; p.grip_force_n = Math.min(fMax, p.grip_force_n * 1.3 + 2); p.lift_accel_mps2 = Math.max(0.2, p.lift_accel_mps2 * 0.4); break;
+    case 'FORCE_LIMIT_EXCEEDED': p.grip_force_n = Math.max(2, p.grip_force_n * 0.85); p.lift_accel_mps2 = Math.max(0.2, p.lift_accel_mps2 * 0.6); break;
+    case 'APPROACH_KNOCKOVER': p.pregrasp_opening_m = OPENING_MAX; p.grasp_height_m = Math.min(b.grasp_height_m[1], p.grasp_height_m + 0.008); break;
+    default: p.lift_accel_mps2 = Math.max(0.2, p.lift_accel_mps2 * 0.7);
+  }
+  p.grip_force_n = num(Math.floor(p.grip_force_n * 2) / 2, 0.5, 1);
+  p.lift_accel_mps2 = num(p.lift_accel_mps2, 0.05, 2);
+  p.grasp_height_m = num(p.grasp_height_m, 0.001, 3);
+  p.pregrasp_opening_m = num(p.pregrasp_opening_m, 0.001, 3);
+  return PARAM_KEYS.some((k) => Math.abs(p[k] - params[k]) > 1e-9) ? p : null;
+}
+
+// Closed-loop offline repair: plan, verify in MuJoCo, refine, verify ... (at most maxRuns physics runs).
+// evaluate(params) -> summary | null (null = cancelled; the loop stops and returns null).
+export async function repairOffline(obj, naive, evaluate, { maxRuns = 4 } = {}) {
+  const plan = planRepair(obj, naive);
+  const tried = [];
+  let params = plan.params;
+  for (let i = 0; i < maxRuns && params; i++) {
+    const after = await evaluate(params);
+    if (!after) return null;
+    tried.push({ params, after });
+    if (after.success || !plan.feasible) break;
+    params = refineRepair(obj, params, after, plan);
+  }
+  const best = tried.find((t) => t.after.success) || tried[tried.length - 1];
+  return { plan, params: best.params, after: best.after, attempts: tried };
 }

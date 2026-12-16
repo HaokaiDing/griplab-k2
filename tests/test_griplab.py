@@ -69,6 +69,103 @@ class MuJoCoEpisodes(unittest.TestCase):
         self.assertGreater(cont["peak_finger_contact_force_n"], bk["object"]["max_safe_force_n"] * 1.3)
 
 
+def run_cli(args, payload, timeout=300):
+    out = subprocess.run([k2.node_bin(), "sim/cli.mjs", *args], cwd=ROOT, input=json.dumps(payload),
+                         capture_output=True, text=True, check=True, timeout=timeout)
+    return json.loads(out.stdout)
+
+
+class PlaygroundLifecycle(unittest.TestCase):
+    """The playground switches objects and rebuilds models constantly; the WASM heap must stay flat."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.res = run_cli(["--lifecycle"], {"episodes": 30})
+
+    def test_heap_stays_flat_across_many_episodes(self):
+        # Regression: every read of mjData.contact copied the contact vector onto the WASM heap and never
+        # freed it (~170 MB per episode); the 2 GB heap aborted after ~12 runs and froze the page.
+        heap = self.res["heap_mb"]
+        self.assertEqual(len(heap), 30)
+        self.assertLessEqual(heap[-1] - heap[0], 16, heap)
+        self.assertLess(heap[-1], 512, heap)
+
+    def test_object_switching_builds_the_selected_object(self):
+        for s in self.res["switches"]:
+            self.assertAlmostEqual(s["model_mass_kg"], s["mass_kg"], places=4, msg=s["id"])
+            self.assertAlmostEqual(s["model_friction"], s["friction_mu"], places=4, msg=s["id"])
+        self.assertEqual([s["id"] for s in self.res["switches"]], ["tool", "bottle", "beaker", "tool", "beaker", "bottle"])
+
+    def test_dispose_is_idempotent_and_async_run_cancels(self):
+        self.assertTrue(self.res["double_dispose_ok"])
+        self.assertIsNone(self.res["cancelled"])
+        self.assertTrue(self.res["async_equals_sync"])
+
+
+class OfflineRepair(unittest.TestCase):
+    """Custom-parameter repair without K2 (static hosting): planned from the physics, verified in MuJoCo."""
+
+    FEASIBLE = [
+        ("tool", {"mass_kg": 1.0, "friction_mu": 0.45}),
+        ("tool", {"mass_kg": 0.8, "friction_mu": 0.35, "com_offset_x_m": -0.03}),
+        ("bottle", {"mass_kg": 0.85, "friction_mu": 0.4, "com_offset_x_m": 0.01}),
+        ("bottle", {"mass_kg": 0.3, "friction_mu": 0.15}),
+        ("beaker", {"mass_kg": 0.45, "max_safe_force_n": 9}),
+        ("beaker", {"mass_kg": 0.2, "friction_mu": 0.3, "max_safe_force_n": 6}),
+    ]
+    IMPOSSIBLE = [
+        ("bottle", {"mass_kg": 1.2, "friction_mu": 0.10, "max_safe_force_n": 5}, "fragile"),
+        ("tool", {"mass_kg": 1.0, "friction_mu": 0.25}, "gripper"),
+        ("bottle", {"mass_kg": 0.85, "friction_mu": 0.22, "com_offset_x_m": 0.025}, "topples"),
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        jobs = [{"case_id": c, "object": o, "mode": "repair_offline"} for c, o in cls.FEASIBLE]
+        jobs += [{"case_id": c, "object": o, "mode": "repair_offline"} for c, o, _ in cls.IMPOSSIBLE]
+        cls.res = run_cli([], {"jobs": jobs})["results"]
+
+    def test_custom_objects_are_repaired_in_mujoco(self):
+        for (cid, obj), r in zip(self.FEASIBLE, self.res):
+            self.assertFalse(r["before"]["success"], (cid, obj))
+            self.assertTrue(r["plan"]["feasible"], (cid, obj))
+            self.assertTrue(r["after"]["success"], f"{cid} {obj}: {r['after']['failure']} {r['after']['detail']}")
+            lim = obj.get("max_safe_force_n", next(c for c in DATA["cases"] if c["id"] == cid)["object"]["max_safe_force_n"])
+            self.assertLessEqual(r["after"]["telemetry"]["max_finger_contact_force_n"], lim)
+            self.assertLessEqual(r["runs"], 4)
+
+    def test_repair_respects_bounds_and_the_slip_crush_window(self):
+        for (cid, obj), r in zip(self.FEASIBLE, self.res):
+            base = next(c for c in DATA["cases"] if c["id"] == cid)["object"]
+            bounds = k2.param_bounds({**base, **obj})
+            for key, (lo, hi) in bounds.items():
+                self.assertTrue(lo <= r["params"][key] <= hi, (cid, key, r["params"][key]))
+            self.assertGreaterEqual(r["params"]["grip_force_n"], r["plan"]["minForce"] - 1e-6)
+            self.assertLessEqual(r["params"]["grip_force_n"], r["plan"]["maxForce"] + 1e-6)
+            self.assertGreater(r["params"]["pregrasp_opening_m"], 2 * base["half_width_m"])
+
+    def test_impossible_objects_are_reported_not_hidden(self):
+        for (cid, obj, reason), r in zip(self.IMPOSSIBLE, self.res[len(self.FEASIBLE):]):
+            self.assertFalse(r["plan"]["feasible"], (cid, obj))
+            self.assertEqual(r["plan"]["reason"], reason, (cid, obj))
+            self.assertFalse(r["after"]["success"], (cid, obj))
+            self.assertEqual(r["runs"], 1)
+
+
+class BrowserK2Request(unittest.TestCase):
+    def test_browser_builds_the_same_k2_request_as_python(self):
+        c = next(x for x in DATA["cases"] if x["id"] == "beaker")
+        case = {"title": c["title"], "object": c["object"], "naive_params": c["naive_params"], "param_bounds": k2.param_bounds(c["object"])}
+        failed = {k: v for k, v in c["before"].items() if k != "trace"}
+        prev = [{"repaired_params": c["naive_params"], "mujoco_failure": "SLIP_DROP", "detail": "d", "telemetry": {"tilt_deg": 1.0}}]
+        for previous in (None, prev):
+            js = run_cli(["--k2-messages"], {"case": case, "failed": failed, "previous": previous})
+            py = k2.build_request_body(k2.build_repair_messages(case, failed, previous))
+            self.assertEqual(js["messages"][0], py["messages"][0])
+            self.assertEqual(json.loads(js["messages"][1]["content"]), json.loads(py["messages"][1]["content"]))
+            self.assertEqual({k: v for k, v in js.items() if k != "messages"}, {k: v for k, v in py.items() if k != "messages"})
+
+
 class RecordedK2Runs(unittest.TestCase):
     def test_schema_and_provider(self):
         self.assertEqual(DATA["schema"], "griplab.runs.v2")

@@ -10,7 +10,7 @@
 python3 server.py                     # http://localhost:8765  (add K2_API_KEY=... for live K2 repairs)
 ```
 
-GitHub Pages / any static host: publish the folder as-is and open `index.html`. The physics, rendering and recorded K2 runs all work without a server. Only the Playground's live K2 button needs the local proxy. Browsers can't load ES modules or WASM from `file://`, so serve the folder over http(s).
+GitHub Pages / any static host: publish the folder as-is and open `index.html`. The physics, rendering and recorded K2 runs all work without a server. On a static host the Playground repairs custom objects with a physics planner (grip force chosen inside the slip/crush window, grasp centred on the CoM, every candidate verified in MuJoCo in the tab, and objects no grasp can lift reported as such); a visitor who enters a K2 key gets live K2 straight from the browser. Browsers can't load ES modules or WASM from `file://`, so serve the folder over http(s).
 
 ## What's real
 
@@ -50,7 +50,7 @@ Result: 0/3 naive grasps hold and 3/3 K2 repairs hold in MuJoCo. The accepted K2
 
 ## Keys and verification
 
-The K2 key is read at runtime from `K2_API_KEY`, a per-request `X-K2-Api-Key` header to the local proxy, or the opt-in `--use-local-pi-key` flag (`~/.pi/agent/models.json`). It stays in memory and is never logged or written anywhere.
+The K2 key is read at runtime from `K2_API_KEY`, a per-request `X-K2-Api-Key` header to the local proxy, the opt-in `--use-local-pi-key` flag (`~/.pi/agent/models.json`), or — on a static host — a key the visitor types into the Playground, which is sent only to the K2 endpoint. It stays in memory and is never logged or written anywhere.
 
 ```bash
 python3 scripts/run_k2_benchmarks.py     # live K2 + MuJoCo -> data/griplab_runs.json (needs node >= 18)

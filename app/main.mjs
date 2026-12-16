@@ -1,6 +1,7 @@
 // GripLab page: live MuJoCo WebAssembly episodes rendered with three.js, plus the recorded real K2 Horizon runs.
 import * as G from '../sim/griplab_sim.mjs';
 import { MjViewer } from './viewer.mjs';
+import { callK2Direct } from './k2.mjs';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -65,15 +66,23 @@ class Player {
     this.verdict = box.querySelector('.verdict');
     PLAYERS.push(this);
   }
-  load(obj, params) { this.spec = { obj, params }; this.restart(); }
+  // The player keeps its own copies, so later slider edits can never leak into a running episode.
+  load(obj, params) { this.spec = { obj: { ...obj }, params: { ...params } }; this.restart(); }
   restart() {
     if (!this.spec) return;
-    if (this.ep) this.ep.dispose();
-    const t0 = performance.now();
-    this.ep = new G.GraspEpisode(mj, this.spec.obj, this.spec.params);
-    this.ep.freeRun = true;
+    const old = this.ep, t0 = performance.now();
+    let ep;
+    try {
+      ep = new G.GraspEpisode(mj, this.spec.obj, this.spec.params);
+    } catch (e) {                       // never leave the viewer drawing a freed model
+      this.ep = null; this.viewer.clear(); if (old) old.dispose();
+      throw e;
+    }
+    ep.freeRun = true;
     this.compileMs = performance.now() - t0;
-    this.viewer.setEpisode(this.ep);
+    this.ep = ep;
+    this.viewer.setEpisode(ep);
+    if (old) old.dispose();             // freed exactly once, after the viewer has switched models
     this.ended = false; this.endAt = null; this.acc = 0; this.shown = false;
     if (this.verdict) this.verdict.classList.remove('show');
     this.viewer.sync(); this.viewer.render(); this.ui();
@@ -421,11 +430,14 @@ function initLoop() {
 
 /* ------------------------------------------------------------------ playground */
 const SERVER = { ok: false, key: false, model: '' };
+const OBJ_KEYS = ['mass_kg', 'friction_mu', 'com_offset_x_m', 'max_safe_force_n'];
+const sameObject = (a, b) => OBJ_KEYS.every((k) => Math.abs(a[k] - b[k]) < 1e-9);
 function initPlayground() {
   const hud = makeHUD($('#pg-hud'));
   const player = new Player($('#pg-box'), { onFrame: (p) => hud(p.ep), home: { pos: [0.98, -0.86, 0.45], target: [0.17, 0.07, 0.03] } });
-  const st = { id: CASES[0].id, obj: null, naive: null, before: null };
-  const loadPreset = (id) => { const c = byId(id); st.id = id; st.obj = { ...c.object }; st.naive = { ...c.naive_params }; };
+  const st = { id: CASES[0].id, obj: null, naive: null, before: null, beforeKey: '' };
+  const loadPreset = (id) => { const c = byId(id); st.id = id; st.obj = { ...c.object }; st.naive = { ...c.naive_params }; st.before = null; st.beforeKey = ''; };
+  const objKey = () => JSON.stringify([st.id, ...OBJ_KEYS.map((k) => st.obj[k])]);
   loadPreset(st.id);
   const objs = $('#pg-objs');
   objs.innerHTML = CASES.map((c) => `<button class="chip" data-id="${c.id}">${esc(c.short)}</button>`).join('');
@@ -437,87 +449,217 @@ function initPlayground() {
   ];
   $('#pg-sliders').innerHTML = '<h4>Customize the object</h4>' + SL.map((s) => `<div class="sl-row"><label for="sl-${s.id}"><span>${s.label}</span><b id="slv-${s.id}"></b></label><input type="range" id="sl-${s.id}" min="${s.min}" max="${s.max}" step="${s.step}"></div>`).join('');
   const fill = (e) => e.style.setProperty('--p', ((e.value - e.min) / (e.max - e.min) * 100) + '%');
-  const showXML = () => { $('#pg-mjcf').textContent = G.objectXML(st.obj).replace(/\n\s+/g, '\n  '); };
+  // Chips, sliders, caption and MJCF are always written from the same st.obj the scene is built from.
+  const syncLabels = () => { $('#pg-sub').textContent = objLine(st.obj); $('#pg-mjcf').textContent = G.objectXML(st.obj).replace(/\n\s+/g, '\n  '); };
   const syncUI = () => {
-    $$('.chip', objs).forEach((b) => b.classList.toggle('on', b.dataset.id === st.id));
+    $$('.chip', objs).forEach((b) => { const on = b.dataset.id === st.id; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
     SL.forEach((s) => { const e = $('#sl-' + s.id), v = s.get(st.obj); e.value = v; fill(e); $('#slv-' + s.id).textContent = s.f(+v); });
-    showXML();
+    syncLabels();
   };
   const out = $('#pg-out');
   const verdict = (r) => `<div class="fcodes"><span class="${r.success ? 'ok' : ''}">${r.success ? 'Holds · carried to the target' : esc(FAIL_TEXT[r.failure] || short(r))}</span></div>`;
-  const rebuild = () => {               // rebuild the object model, run the naive grasp, then replay it live
-    st.before = G.runEpisode(mj, st.obj, st.naive);
-    player.load(st.obj, st.naive);
-    $('#pg-sub').textContent = objLine(st.obj);
-    out.innerHTML = `<h4>${st.before.success ? 'This grasp still holds.' : 'The naive grasp fails.'}</h4>${verdict(st.before)}<p style="color:var(--ink2)">${st.before.success ? 'Lower the friction, shift the CoM or drop the fragile limit until it breaks.' : 'Now let K2 repair it.'}</p>`;
+  const spinner = (t) => `<h4><span class="spin"></span> ${t}</h4>`;
+  const showError = (e) => { console.error(e); out.innerHTML = `<h4 class="bad-c">The simulation stopped.</h4><p style="color:var(--ink2)">Press Reset to start this object again.</p>`; };
+
+  // ---- one run token for every action: a newer action cancels whatever is still in flight
+  const btnTest = $('#pg-test'), btnK2 = $('#pg-k2'), btnReset = $('#pg-reset');
+  const LABEL = { test: btnTest.textContent, k2: btnK2.textContent };
+  let runId = 0, busy = null, abortCtl = null, tmr = 0;
+  const setBusy = (kind) => {
+    busy = kind;
+    btnTest.disabled = btnK2.disabled = !!kind;
+    btnTest.innerHTML = kind === 'sim' ? '<span class="spin"></span>Simulating…' : LABEL.test;
+    btnK2.innerHTML = kind === 'repair' ? '<span class="spin"></span>Repairing…' : LABEL.k2;
+    btnTest.setAttribute('aria-busy', kind === 'sim'); btnK2.setAttribute('aria-busy', kind === 'repair');
   };
-  let tmr = 0;
+  const begin = (kind) => {
+    runId++; clearTimeout(tmr);
+    if (abortCtl) { abortCtl.abort(); abortCtl = null; }
+    setBusy(kind);
+    return runId;
+  };
+  const live = (id) => id === runId;
+  const done = (id) => { if (live(id)) setBusy(null); };
+  // Headless MuJoCo episode in time-boxed chunks (the page keeps painting); null once superseded.
+  const evaluate = (id, obj, params) => G.runEpisodeAsync(mj, obj, params, { cancelled: () => !live(id) });
+  const loadScene = (obj, params) => player.load(obj, params);
+
+  const naiveText = (r) => `<h4>${r.success ? 'This grasp still holds.' : 'The naive grasp fails.'}</h4>${verdict(r)}<p style="color:var(--ink2)">${r.success ? 'Lower the friction, shift the CoM or drop the fragile limit until it breaks.' : 'Now let K2 repair it.'}</p>`;
+  const naiveResult = async (id) => {          // cached per object; recomputed only when the object changed
+    const key = objKey();
+    if (st.before && st.beforeKey === key) return st.before;
+    const r = await evaluate(id, { ...st.obj }, { ...st.naive });
+    if (!r || !live(id)) return null;
+    st.before = r; st.beforeKey = key;
+    return r;
+  };
+  const rebuild = async () => {               // the object changed: rebuild the model, replay the naive grasp, verify it
+    const id = begin('sim');
+    try {
+      syncUI(); st.before = null;
+      loadScene(st.obj, st.naive);
+      out.innerHTML = spinner('Simulating the naive grasp…');
+      const r = await naiveResult(id);
+      if (r) out.innerHTML = naiveText(r);
+    } catch (e) { if (live(id)) showError(e); } finally { done(id); }
+  };
   SL.forEach((s) => { const e = $('#sl-' + s.id);
-    e.addEventListener('input', () => { s.set(st.obj, +e.value); fill(e); $('#slv-' + s.id).textContent = s.f(+e.value); showXML(); clearTimeout(tmr); tmr = setTimeout(rebuild, 260); }); });
-  objs.addEventListener('click', (e) => { const b = e.target.closest('.chip'); if (!b) return; loadPreset(b.dataset.id); syncUI(); rebuild(); });
-  $('#pg-reset').addEventListener('click', () => { loadPreset(st.id); syncUI(); rebuild(); });
-  $('#pg-test').addEventListener('click', () => player.load(st.obj, st.naive));
-  const diffTable = (p) => `<div class="diff" style="background:var(--band)"><div class="diff-row diff-head"><span>Parameter</span><span class="nv">Naive</span><span class="kv">K2</span></div>${Object.keys(PNAME).map((k) => { const a = st.naive[k], b = +p[k], ch = Math.abs(a - b) > 1e-9; return `<div class="diff-row"><span>${PNAME[k][0]}</span><span class="nv">${pv(k, a)}</span><span class="kv${ch ? ' ch' : ''}">${pv(k, b)}</span></div>`; }).join('')}</div>`;
-  const showRepair = (diag, params, after, reasoning) => {
-    player.load(st.obj, params);
-    out.innerHTML = `<h4>K2 repair · ${after.success ? '<span class="ok-c">Holds</span>' : '<span class="bad-c">Still fails</span>'}</h4>
-      ${diag ? `<p>${esc(diag)}</p>` : ''}${diffTable(params)}${verdict(after)}
-      ${reasoning ? `<details class="trace" style="background:var(--band)"><summary>K2's full reasoning</summary><pre class="thin-scroll">${esc(reasoning)}</pre></details>` : ''}`;
+    e.addEventListener('input', () => {
+      begin('sim');                            // cancel now; rebuild once the slider rests
+      s.set(st.obj, +e.value); st.before = null; fill(e); $('#slv-' + s.id).textContent = s.f(+e.value); syncLabels();
+      tmr = setTimeout(rebuild, 260);
+    }); });
+  objs.addEventListener('click', (e) => { const b = e.target.closest('.chip'); if (!b) return; loadPreset(b.dataset.id); rebuild(); });
+  btnReset.addEventListener('click', () => { loadPreset(st.id); rebuild(); });
+  btnTest.addEventListener('click', async () => {
+    if (busy) return;
+    const id = begin('sim');
+    try {
+      loadScene(st.obj, st.naive);
+      if (!(st.before && st.beforeKey === objKey())) out.innerHTML = spinner('Simulating the naive grasp…');
+      const r = await naiveResult(id);
+      if (r) out.innerHTML = naiveText(r);
+    } catch (e) { if (live(id)) showError(e); } finally { done(id); }
+  });
+
+  // ---- repair result
+  const diffTable = (naive, p, col) => `<div class="diff" style="background:var(--band)"><div class="diff-row diff-head"><span>Parameter</span><span class="nv">Naive</span><span class="kv">${col}</span></div>${Object.keys(PNAME).map((k) => { const a = naive[k], b = +p[k], ch = Math.abs(a - b) > 1e-9; return `<div class="diff-row"><span>${PNAME[k][0]}</span><span class="nv">${pv(k, a)}</span><span class="kv${ch ? ' ch' : ''}">${pv(k, b)}</span></div>`; }).join('')}</div>`;
+  const showRepair = (obj, naive, res) => {
+    loadScene(obj, res.params);
+    const a = res.after, head = res.title || (res.source === 'planner' ? 'Physics repair' : 'K2 repair');
+    const tag = res.impossible ? '<span class="bad-c">No safe grasp exists</span>' : a.success ? '<span class="ok-c">Holds</span>' : '<span class="bad-c">Still fails</span>';
+    out.innerHTML = `<h4>${esc(head)} · ${tag}</h4>
+      ${res.diag ? `<p>${esc(res.diag)}</p>` : ''}${diffTable(naive, res.params, res.source === 'planner' ? 'Repair' : 'K2')}${verdict(a)}
+      ${res.foot ? `<p class="note">${esc(res.foot)}</p>` : ''}
+      ${res.reasoning ? `<details class="trace" style="background:var(--band)"><summary>K2's full reasoning</summary><pre class="thin-scroll">${esc(res.reasoning)}</pre></details>` : ''}`;
   };
-  // Offline: replay K2's saved repair for this preset on the current object, re-run in this tab's physics.
-  const offlineRepair = () => {
-    const c = byId(st.id); if (!c.k2) return;
-    const after = G.runEpisode(mj, st.obj, c.k2.repaired_params);
-    showRepair(after.success ? crispDiag(c) : 'K2’s saved repair was made for the original object. Connect live K2 to repair this one.', c.k2.repaired_params, after, '');
+  const cm = (x) => `${x >= 0 ? '+' : ''}${fmt(x * 100, 1)} cm`;
+  const plannerDiag = (obj, plan, p) => {
+    const lim = obj.max_safe_force_n;
+    if (plan.reason === 'topples') return `The centre of mass sits ${cm(obj.com_offset_x_m)} off-centre, past the edge of the object's ${fmt(G.footprintHalfX(obj) * 100, 1)} cm half-base, so it falls over before the gripper arrives. No grasp can pick it up.`;
+    if (plan.reason === 'fragile') return `Lifting ${fmt(obj.mass_kg, 2)} kg at μ ${fmt(obj.friction_mu, 2)} needs at least ${fmt(plan.minForceAny, 1)} N of grip, but the ${lim} N fragile limit allows only ${fmt(plan.maxForce, 1)} N. Any grip either crushes it or drops it.`;
+    if (plan.reason === 'gripper') return `Lifting ${fmt(obj.mass_kg, 2)} kg at μ ${fmt(obj.friction_mu, 2)} needs at least ${fmt(plan.minForceAny, 1)} N of grip, more than the gripper's ${G.GRIP_FORCE_MAX} N maximum. Make it lighter or less slippery.`;
+    const parts = [`Needs at least ${fmt(plan.minForce, 1)} N of grip to stop slipping${plan.limitedBy === 'fragile' ? ` and at most ${fmt(plan.maxForce, 1)} N to stay under the ${lim} N limit` : ''}.`,
+      `Grips at ${fmt(p.grip_force_n, 1)} N and lifts at ${fmt(p.lift_accel_mps2, 2)} m/s²`];
+    if (Math.abs(obj.com_offset_x_m) > 0.003) parts[1] += Math.abs(p.grasp_offset_x_m - obj.com_offset_x_m) < 0.002 ? ', centred on the CoM' : ', as close to the CoM as the fingers allow';
+    return parts.join(' ') + '.';
   };
-  // ---- live K2 through the local proxy; the browser re-runs every proposal in MuJoCo
-  const kbtn = $('#pg-k2'), keyIn = $('#pg-key'), status = $('#pg-k2-status');
+  // Offline repair: K2's recorded fix for an untouched preset, otherwise a physics-derived grasp,
+  // verified and refined in this tab's MuJoCo.
+  const offlineRepair = async (id, obj, naive, before, onRun) => {
+    const c = byId(st.id);
+    if (c.k2 && sameObject(obj, c.object)) {
+      onRun(1);
+      const after = await evaluate(id, obj, c.k2.repaired_params);
+      if (!after) return null;
+      if (after.success) return { source: 'recorded', params: c.k2.repaired_params, after, diag: crispDiag(c), reasoning: c.k2.diagnosis + (c.k2.reasoning ? '\n\n' + c.k2.reasoning : '') };
+    }
+    let n = 0;
+    const r = await G.repairOffline(obj, naive, (p) => { onRun(++n); return evaluate(id, obj, p); });
+    if (!r) return null;
+    return { source: 'planner', params: r.params, after: r.after, impossible: !r.plan.feasible, diag: plannerDiag(obj, r.plan, r.params),
+      foot: !r.plan.feasible ? 'Showing the best possible grasp, simulated in MuJoCo.'
+        : r.after.success ? `Planned from the object's physics and verified in MuJoCo in your browser (${r.attempts.length} run${r.attempts.length > 1 ? 's' : ''}).`
+        : `None of ${r.attempts.length} grasps verified in MuJoCo held this object. Add a K2 key to let K2 search further.` };
+  };
+  // Live K2: through the local server's /api/repair, or straight from the browser with a visitor's key.
+  // Every proposal is re-run here in MuJoCo; failures go back to K2 (closed loop, up to 3 proposals).
+  const liveRepair = async (id, obj, naive, before, key, setHead) => {
+    const failed = { ...before }; delete failed.trace;
+    const ac = new AbortController(); abortCtl = ac;
+    const previous = []; let last = null, err = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      let k2;
+      try {
+        if (SERVER.ok) {
+          const h = { 'Content-Type': 'application/json' }; if (key) h['X-K2-Api-Key'] = key;
+          const r = await fetch('api/repair', { method: 'POST', headers: h, signal: ac.signal, body: JSON.stringify({ title: `Custom ${obj.name}`, object: obj, naive_params: naive, failed, previous_attempts: previous }) });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok || !j.ok) { err = j.error || 'HTTP ' + r.status; if (r.status === 401 || (r.status >= 500 && r.status !== 502)) break; continue; }
+          k2 = j.k2;
+        } else {
+          k2 = await callK2Direct(key, { title: `Custom ${obj.name}`, object: obj, naive_params: naive }, failed, previous, { signal: ac.signal });
+        }
+      } catch (e) {
+        if (!live(id)) return null;
+        err = e.status === 401 || e.status === 403 ? 'the K2 key was rejected' : e.message || String(e);
+        if (e.status === 401 || e.status === 403 || e.name === 'TypeError') break;
+        continue;
+      }
+      if (!live(id)) return null;
+      setHead(`K2 proposal ${attempt} · verifying in MuJoCo…`);
+      const params = k2.repaired_params, after = await evaluate(id, obj, params);
+      if (!after) return null;
+      last = { source: 'k2', params, after, diag: firstSentence(k2.diagnosis),
+        reasoning: [k2.diagnosis, ...(k2.changes_summary || []).map((x) => '• ' + x), k2.reasoning || ''].filter(Boolean).join('\n\n') };
+      if (after.success) return last;
+      previous.push({ repaired_params: params, mujoco_failure: after.failure, detail: after.detail, telemetry: after.telemetry });
+      setHead('Refining the grasp with K2…');
+    }
+    return last || { error: err || 'no usable reply' };
+  };
+  const keyIn = $('#pg-key'), status = $('#pg-k2-status');
+  btnK2.addEventListener('click', async () => {
+    if (busy) return;
+    const id = begin('repair');
+    const obj = { ...st.obj }, naive = { ...st.naive }, t0 = performance.now();
+    let head = 'Checking the naive grasp…';
+    const paint = () => { if (live(id)) out.innerHTML = spinner(`${esc(head)} <span class="timer">${((performance.now() - t0) / 1000).toFixed(1)} s</span>`); };
+    const setHead = (h) => { head = h; paint(); };
+    const timer = setInterval(paint, 100); paint();
+    try {
+      const before = await naiveResult(id);
+      if (!before) return;
+      if (before.success) {
+        loadScene(obj, naive);
+        out.innerHTML = `<h4>Nothing to repair yet.</h4><p style="color:var(--ink2)">This grasp holds. Break it first — lower the friction, shift the CoM or drop the fragile limit.</p>`;
+        return;
+      }
+      const key = keyIn.value.trim();
+      let res = null, note = '';
+      if ((SERVER.ok && SERVER.key) || key) {
+        setHead('K2 is diagnosing the failure…');
+        res = await liveRepair(id, obj, naive, before, key, setHead);
+        if (!live(id)) return;
+        if (res && res.error) { note = `Live K2 unavailable (${res.error}) — showing the physics repair instead.`; res = null; }
+      }
+      if (!res) {
+        setHead('Planning a grasp from the physics…');
+        res = await offlineRepair(id, obj, naive, before, (n) => setHead(`Verifying in MuJoCo · run ${n}…`));
+        if (!res || !live(id)) return;
+        if (note) res.foot = `${note} ${res.foot || ''}`.trim();
+      }
+      clearInterval(timer);
+      showRepair(obj, naive, res);
+    } catch (e) { if (live(id)) showError(e); } finally { clearInterval(timer); done(id); }
+  });
+
+  // ---- K2 connection status: server key, a visitor's key (sent straight to K2), or offline physics repair
   const setStatus = () => {
-    $('#pg-keywrap').style.display = SERVER.ok && !SERVER.key ? '' : 'none';
+    $('#pg-keywrap').style.display = SERVER.ok && SERVER.key ? 'none' : '';
+    const typed = !!keyIn.value.trim();
     status.innerHTML = SERVER.ok && SERVER.key ? '<span class="k2dot on"></span>Live K2 ready'
-      : SERVER.ok ? '<span class="k2dot"></span>Enter a K2 key to go live' : '<span class="k2dot"></span>Offline demo mode';
+      : typed ? '<span class="k2dot on"></span>Live K2 · your key stays in this tab'
+      : '<span class="k2dot"></span>Offline physics repair · add a K2 key for live K2';
   };
+  keyIn.addEventListener('input', setStatus);
   fetch('api/health', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((j) => { if (j && j.ok) Object.assign(SERVER, { ok: true, key: !!j.k2_key_available, model: j.model }); setStatus(); }).catch(() => setStatus());
   setStatus();
-  let busy = false;
-  kbtn.addEventListener('click', async () => {
-    if (busy) return;
-    if (!st.before) rebuild();
-    const before = st.before;
-    if (before.success) { out.innerHTML = `<h4>Nothing to repair yet.</h4><p style="color:var(--ink2)">This grasp holds. Break it first — lower the friction, shift the CoM or drop the fragile limit.</p>`; return; }
-    const key = keyIn.value.trim();
-    if (!SERVER.ok) { offlineRepair(); return; }
-    if (!SERVER.key && !key) { out.innerHTML = `<h4>Enter a K2 key.</h4><p style="color:var(--ink2)">Add a key above to run a live repair.</p>`; return; }
-    busy = true; kbtn.disabled = true; const t0 = performance.now();
-    const render = (head) => { out.innerHTML = `<h4>${head}</h4>`; };
-    render(`<span class="spin"></span> K2 is diagnosing the failure… <span class="timer" id="pg-timer">0.0 s</span>`);
-    const tick = setInterval(() => { const e = $('#pg-timer'); if (e) e.textContent = ((performance.now() - t0) / 1000).toFixed(1) + ' s'; }, 100);
-    const previous = [];
-    try {
-      let final = null, last = null, err = '';
-      for (let attempt = 1; attempt <= 3 && !final; attempt++) {
-        const h = { 'Content-Type': 'application/json' }; if (key) h['X-K2-Api-Key'] = key;
-        const failed = { ...before }; delete failed.trace;
-        const r = await fetch('api/repair', { method: 'POST', headers: h, body: JSON.stringify({ title: `Custom ${st.obj.name}`, object: st.obj, naive_params: st.naive, failed, previous_attempts: previous }) });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok || !j.ok) { err = j.error || 'HTTP ' + r.status; console.warn('K2 repair:', err); if (r.status === 401 || r.status >= 500 && r.status !== 502) break; continue; }
-        const k2 = j.k2, params = k2.repaired_params;
-        const after = G.runEpisode(mj, st.obj, params);           // verified here, in this tab's MuJoCo
-        last = { k2, params, after };
-        if (after.success) final = last;
-        else { previous.push({ repaired_params: params, mujoco_failure: after.failure, detail: after.detail, telemetry: after.telemetry }); render(`<span class="spin"></span> Refining the grasp… <span class="timer" id="pg-timer"></span>`); }
-      }
-      const res = final || last;
-      if (!res) throw new Error(err || 'no usable reply');
-      const k2 = res.k2;
-      showRepair(firstSentence(k2.diagnosis), res.params, res.after, [k2.diagnosis, ...(k2.changes_summary || []).map((x) => '• ' + x), k2.reasoning || ''].filter(Boolean).join('\n\n'));
-    } catch (e) {
-      console.warn('K2 repair failed:', e);
-      out.innerHTML = `<h4 class="bad-c">Live K2 is unavailable right now.</h4><p style="color:var(--ink2)">Please try again in a moment.</p>`;
-    } finally { clearInterval(tick); busy = false; kbtn.disabled = false; }
-  });
-  syncUI(); rebuild();
-  window.GripLab.playground = { player, st, rebuild, set(id, v) { const s = SL.find((x) => x.id === id); s.set(st.obj, v); syncUI(); rebuild(); }, select(id) { const b = $(`#pg-objs .chip[data-id="${id}"]`); if (b) b.click(); } };
+  rebuild();
+  window.GripLab.playground = {
+    player, st, rebuild,
+    set(id, v) { const s = SL.find((x) => x.id === id); s.set(st.obj, v); rebuild(); },
+    select(id) { const b = $(`#pg-objs .chip[data-id="${id}"]`); if (b) b.click(); },
+    // What the visitor sees, for checks: selected chip, sliders, caption and the object inside the live model.
+    state() {
+      const ep = player.ep, on = $('#pg-objs .chip.on');
+      return { runId, busy, chip: on && on.dataset.id, caption: $('#pg-sub').textContent,
+        sliders: Object.fromEntries(SL.map((s) => [s.id, +$('#sl-' + s.id).value])), obj: { ...st.obj },
+        scene: ep && { name: ep.obj.name, mass_kg: ep.obj.mass_kg, model_mass_kg: +ep.m.body_mass[ep.obody].toFixed(4), friction_mu: ep.obj.friction_mu,
+          model_friction: +ep.m.geom_friction[3 * ep.firstObjGeom].toFixed(4), com_offset_x_m: ep.obj.com_offset_x_m, max_safe_force_n: ep.obj.max_safe_force_n,
+          caption: objLine(ep.obj), params: { ...ep.params } } };
+    },
+  };
 }
 
 /* ------------------------------------------------------------------ table + FAQ */

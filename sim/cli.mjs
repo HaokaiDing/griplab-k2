@@ -18,15 +18,54 @@ if (process.argv.includes('--describe')) {
   }) + '\n');
   process.exit(0);
 }
+if (process.argv.includes('--k2-messages')) {   // the browser's K2 request, for the parity test with griplab_k2.py
+  const { buildRepairMessages, buildRequestBody } = await import('../app/k2.mjs');
+  const { case: c, failed, previous } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  process.stdout.write(JSON.stringify(buildRequestBody(buildRepairMessages(c, failed, previous))) + '\n');
+  process.exit(0);
+}
+// WASM heap size, observed through Memory.grow (the module does not export its heap).
+let wasmMem = null;
+const grow = WebAssembly.Memory.prototype.grow;
+WebAssembly.Memory.prototype.grow = function (pages) { wasmMem = this; return grow.call(this, pages); };
+const heapMB = () => (wasmMem ? Math.round(wasmMem.buffer.byteLength / 1048576) : 0);
 const input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
 const mj = await loadMujoco();
 await G.installAssets(mj, async (p) => fs.readFileSync(path.join(ROOT, 'assets', 'yam', p)));
+if (process.argv.includes('--lifecycle')) {
+  // Model lifecycle checks for the playground: object switching, idempotent dispose, cancellation, heap.
+  const out = { switches: [], heap_mb: [] };
+  for (const id of ['tool', 'bottle', 'beaker', 'tool', 'beaker', 'bottle']) {
+    const c = G.CASES.find((x) => x.id === id);
+    const obj = { ...c.object, mass_kg: +(c.object.mass_kg + 0.11).toFixed(2) };
+    const ep = new G.GraspEpisode(mj, obj, c.naive_params);
+    ep.step(200);
+    out.switches.push({ id, mass_kg: obj.mass_kg, model_mass_kg: +ep.m.body_mass[ep.obody].toFixed(4),
+      model_friction: +ep.m.geom_friction[3 * ep.firstObjGeom].toFixed(4), friction_mu: obj.friction_mu });
+    ep.dispose(); ep.dispose(); ep.step(10);                      // second dispose and late step are no-ops
+    out.double_dispose_ok = true;
+  }
+  let polls = 0;
+  const c0 = G.CASES[0];
+  out.cancelled = await G.runEpisodeAsync(mj, c0.object, c0.naive_params, { cancelled: () => ++polls > 2 });
+  out.async_equals_sync = JSON.stringify(await G.runEpisodeAsync(mj, c0.object, c0.naive_params)) === JSON.stringify(G.runEpisode(mj, c0.object, c0.naive_params));
+  for (let i = 0; i < (input.episodes || 24); i++) { const c = G.CASES[i % 3]; G.runEpisode(mj, c.object, c.naive_params); out.heap_mb.push(heapMB()); }
+  process.stdout.write(JSON.stringify(out) + '\n');
+  process.exit(0);
+}
 const results = [];
 for (const job of input.jobs || []) {
   const c = G.CASES.find((x) => x.id === job.case_id);
   const obj = { ...(c ? c.object : {}), ...(job.object || {}) };
   const params = { ...(c ? c.naive_params : {}), ...(job.params || {}) };
   const t0 = Date.now();
+  if (job.mode === 'repair_offline') {      // the playground's offline repair, verified in MuJoCo
+    const before = G.runEpisode(mj, obj, params);
+    const r = await G.repairOffline(obj, params, (p) => G.runEpisode(mj, obj, p));
+    const strip = (x) => { const y = { ...x }; delete y.trace; return y; };
+    results.push({ before: strip(before), plan: r.plan, params: r.params, after: strip(r.after), runs: r.attempts.length, wall_ms: Date.now() - t0 });
+    continue;
+  }
   const s = G.runEpisode(mj, obj, params);
   if (!input.trace) delete s.trace;
   s.params = params; s.wall_ms = Date.now() - t0; s.engine = 'mujoco-js@0.0.7 (MuJoCo WebAssembly), mj_step @ 500 Hz';
