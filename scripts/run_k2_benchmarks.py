@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run the GripLab scenarios: real MuJoCo WASM (I2RT YAM) + live K2 Horizon.
+"""Run the GripLab scenarios: real MuJoCo WASM (I2RT YAM 6-DoF and Franka Panda 7-DoF) + live K2 Horizon.
 
-For each case: run the naive transferred grasp in real MuJoCo (mj_step via
+Cases that already hold a verified K2 repair in data/griplab_runs.json are kept as recorded (pass
+``--force`` to re-run them, or ``--only <ids>`` to re-run specific cases). For each remaining case: run the naive transferred grasp in real MuJoCo (mj_step via
 ``node sim/cli.mjs``; it must fail), send the MuJoCo failure telemetry to K2
 Horizon, re-run K2's repaired parameters in the same MuJoCo simulation, feed
 any remaining failure back to K2 (closed loop, <= --max-attempts), and save
@@ -145,6 +146,7 @@ def run_case(case, creds, max_attempts):
                      "telemetry": after["telemetry"]})
     return {
         "id": case["id"],
+        "robot": case.get("robot", "yam"),
         "title": case["title"],
         "short": case.get("short", case["title"]),
         "story": case["story"],
@@ -165,19 +167,32 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-attempts", type=int, default=3)
     ap.add_argument("--only", nargs="*", help="case ids to run")
+    ap.add_argument("--robot", choices=ps.ROBOT_IDS, help="only run this robot's cases")
+    ap.add_argument("--force", action="store_true", help="re-run cases that already have a verified K2 repair")
     args = ap.parse_args()
-    creds = load_k2_creds()
-    print(f"Endpoint {creds[0]} model {creds[1]} (key loaded in memory)")
     desc = ps.describe()
-    cases = [c for c in desc["cases"] if not args.only or c["id"] in args.only]
+    old = {c["id"]: c for c in json.loads(OUT.read_text())["cases"]} if OUT.exists() else {}
+    verified = {i for i, c in old.items() if c.get("after") and c["after"].get("success") and (c.get("k2") or {}).get("finish_reason") == "stop"}
+    cases = [c for c in desc["cases"]
+             if (not args.only or c["id"] in args.only) and (not args.robot or c.get("robot", "yam") == args.robot)
+             and (args.force or args.only or c["id"] not in verified)]
+    for c in desc["cases"]:
+        if c["id"] in verified and c not in cases:
+            print(f"== {c['title']} ({c.get('robot', 'yam')}): kept the recorded, verified K2 repair")
     results = []
-    for case in cases:
-        print(f"== {case['title']}")
-        results.append(run_case(case, creds, args.max_attempts))
-    if args.only and OUT.exists():
-        old = {c["id"]: c for c in json.loads(OUT.read_text())["cases"]}
-        old.update({c["id"]: c for c in results})
-        results = [old[c["id"]] for c in desc["cases"] if c["id"] in old]
+    if cases:
+        creds = load_k2_creds()
+        print(f"Endpoint {creds[0]} model {creds[1]} (key loaded in memory)")
+        for case in cases:
+            print(f"== {case['title']} ({case.get('robot', 'yam')})")
+            results.append(run_case(case, creds, args.max_attempts))
+        model = creds[1]
+    else:
+        model = ps.K2_MODEL
+    old.update({c["id"]: c for c in results})
+    for c in old.values():
+        c.setdefault("robot", "yam")
+    results = [old[c["id"]] for c in desc["cases"] if c["id"] in old]
 
     ok = [c for c in results if c["after"] and c["after"]["success"]]
     lat = [c["k2"]["latency_s"] for c in ok]
@@ -187,18 +202,24 @@ def main():
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "provider": {
             "endpoint": "https://api.ifm.ai/v1/chat/completions",
-            "model": creds[1],
-            "request": {k: v for k, v in ps.build_request_body([], creds[1]).items() if k not in ("messages", "model")},
+            "model": model,
+            "request": {k: v for k, v in ps.build_request_body([], model).items() if k not in ("messages", "model")},
             "system_prompt": ps.SYSTEM_PROMPT,
+            "system_prompts": {r: ps.system_prompt(r) for r in ps.ROBOT_IDS},
         },
         "physics": {
             "engine": "MuJoCo WebAssembly (mujoco-js 0.0.7)",
             "robot": ps.ROBOT,
+            "robots": ps.ROBOTS,
             "success_rule": ps.SUCCESS_RULE,
             **desc["constants"],
         },
         "cases": results,
         "summary": {
+            "robots": {r: {"cases": sum(1 for c in results if c["robot"] == r),
+                           "naive_failed": sum(1 for c in results if c["robot"] == r and not c["before"]["success"]),
+                           "repaired": sum(1 for c in results if c["robot"] == r and c["after"] and c["after"]["success"])}
+                       for r in ps.ROBOT_IDS},
             "cases": len(results),
             "naive_failed": sum(1 for c in results if not c["before"]["success"]),
             "repaired": len(ok),

@@ -150,8 +150,11 @@ def repair(body: dict, api_key: str) -> dict:
     """One K2 proposal for a MuJoCo failure. The browser re-runs it in MuJoCo and may call again
     with ``previous_attempts`` (closed loop). Truncated replies are retried here."""
     obj = _clean_object(body.get("object"))
-    case = {"title": str(body.get("title", obj["name"]))[:80], "object": obj,
-            "naive_params": _clean_params(body.get("naive_params")), "param_bounds": ps.param_bounds(obj)}
+    robot = body.get("robot") or "yam"
+    if robot not in ps.ROBOT_IDS:
+        raise ValueError(f"robot must be one of {list(ps.ROBOT_IDS)}")
+    case = {"title": str(body.get("title", obj["name"]))[:80], "object": obj, "robot": robot,
+            "naive_params": _clean_params(body.get("naive_params")), "param_bounds": ps.param_bounds(obj, robot)}
     failed = _clean_failed(body.get("failed"))
     messages = ps.build_repair_messages(case, failed, _clean_previous(body.get("previous_attempts")) or None)
     rejected = []

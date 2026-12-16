@@ -1,15 +1,17 @@
 // Three.js studio renderer for a live MuJoCo model. It draws exactly what mjModel/mjData contain:
-// the YAM visual meshes come from model.mesh_vert/mesh_face, and every frame each geom is placed
-// at data.geom_xpos / data.geom_xmat. Contact arrows come from data.contact + data.efc_force.
+// the robot visual meshes (I2RT YAM or Franka Panda) come from model.mesh_vert/mesh_face, and every frame
+// each geom is placed at data.geom_xpos / data.geom_xmat. Contact arrows come from data.contact + data.efc_force.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import { TABLE_Z, TARGET_POS } from '../sim/griplab_sim.mjs';
 
 const BG = 0xF5F5F7;
-const meshCache = new Map();     // mesh id -> BufferGeometry (the robot is identical across models)
+const meshCache = new Map();     // robot + mesh id -> BufferGeometry (each robot is identical across models)
 
-function meshGeometry(m, id) {
-  const key = `${id}:${m.mesh_vertnum[id]}:${m.mesh_facenum[id]}`;
+// smooth = use MuJoCo's own crease-aware vertex normals (mesh_normal / mesh_facenormal) for curved castings
+// like the Panda's; otherwise flat face normals (the YAM's machined CAD parts).
+function meshGeometry(m, id, robot = 'yam', smooth = false) {
+  const key = `${robot}:${id}:${m.mesh_vertnum[id]}:${m.mesh_facenum[id]}`;
   if (meshCache.has(key)) return meshCache.get(key);
   const va = m.mesh_vertadr[id], vn = m.mesh_vertnum[id], fa = m.mesh_faceadr[id], fn = m.mesh_facenum[id];
   const V = m.mesh_vert, F = m.mesh_face;
@@ -23,7 +25,18 @@ function meshGeometry(m, id) {
   }
   let g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.computeVertexNormals();
+  let normals = null;
+  if (smooth) {
+    try {
+      const na = m.mesh_normaladr[id], nn = m.mesh_normalnum[id], N = m.mesh_normal, FN = m.mesh_facenormal;
+      normals = new Float32Array(fn * 9);
+      for (let f = 0; f < fn; f++) for (let k = 0; k < 3; k++) {
+        const n = FN[3 * (fa + f) + k]; if (n < 0 || n >= nn) { normals = null; break; }
+        normals[9 * f + 3 * k] = N[3 * (na + n)]; normals[9 * f + 3 * k + 1] = N[3 * (na + n) + 1]; normals[9 * f + 3 * k + 2] = N[3 * (na + n) + 2];
+      }
+    } catch (_) { normals = null; }
+  }
+  if (normals) g.setAttribute('normal', new THREE.BufferAttribute(normals, 3)); else g.computeVertexNormals();
   meshCache.set(key, g);
   return g;
 }
@@ -35,7 +48,19 @@ const MAT = {
   steel: () => new THREE.MeshPhysicalMaterial({ color: 0x9EA3AA, roughness: 0.28, metalness: 0.92 }),
   bottle: () => new THREE.MeshPhysicalMaterial({ color: 0x3E8E7E, roughness: 0.12, metalness: 0.0, transmission: 0.55, thickness: 0.02, ior: 1.46, transparent: true, opacity: 0.92, clearcoat: 1, clearcoatRoughness: 0.05 }),
   glass: () => new THREE.MeshPhysicalMaterial({ color: 0xBFDDF0, roughness: 0.06, metalness: 0.0, transmission: 0.55, thickness: 0.006, ior: 1.47, transparent: true, opacity: 0.78, clearcoat: 1, clearcoatRoughness: 0.02, side: THREE.DoubleSide }),
+  // Franka Panda: gloss-white powder-coated castings, satin off-white covers, anodized dark-grey joints, status LEDs.
+  pandaWhite: () => new THREE.MeshPhysicalMaterial({ color: 0xF2F2F4, roughness: 0.3, metalness: 0.0, clearcoat: 0.9, clearcoatRoughness: 0.18, sheen: 0.2, sheenColor: 0xFFFFFF }),
+  pandaSatin: () => new THREE.MeshPhysicalMaterial({ color: 0xDCDFE3, roughness: 0.48, metalness: 0.05, clearcoat: 0.4, clearcoatRoughness: 0.35 }),
+  pandaAnodized: () => new THREE.MeshPhysicalMaterial({ color: 0x45464C, roughness: 0.36, metalness: 0.6, clearcoat: 0.35, clearcoatRoughness: 0.3 }),
+  led: (c) => new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 0.55, roughness: 0.3 }),
 };
+// Panda material from the MJCF material rgba (white / off_white / black / light_blue / green).
+function pandaMaterial(r, g, b) {
+  if (b > 0.6 && r < 0.2) return MAT.led(0x1E9BE0);
+  if (g > 0.8 && r < 0.2) return MAT.led(0x2DBE6C);
+  const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return l > 0.97 ? MAT.pandaWhite() : l > 0.6 ? MAT.pandaSatin() : MAT.pandaAnodized();
+}
 
 function makeArrow() {
   const g = new THREE.Group();
@@ -128,9 +153,12 @@ export class MjViewer {
       const type = m.geom_type[g], grp = m.geom_group[g], body = m.geom_bodyid[g];
       let mesh = null, own = true;
       const s = [m.geom_size[3 * g], m.geom_size[3 * g + 1], m.geom_size[3 * g + 2]];
-      if (type === 7 && grp === 2) {               // YAM visual mesh
-        const mat = m.geom_matid[g] >= 0 && m.mat_rgba[4 * m.geom_matid[g]] > 0.5 ? MAT.aluminium() : MAT.graphite();
-        mesh = new THREE.Mesh(meshGeometry(m, m.geom_dataid[g]), mat); own = false;
+      if (type === 7 && grp === 2) {               // robot visual mesh
+        const rid = ep.robot ? ep.robot.id : 'yam', mi = m.geom_matid[g];
+        let mat;
+        if (rid === 'panda') mat = mi >= 0 ? pandaMaterial(m.mat_rgba[4 * mi], m.mat_rgba[4 * mi + 1], m.mat_rgba[4 * mi + 2]) : MAT.pandaWhite();
+        else mat = mi >= 0 && m.mat_rgba[4 * mi] > 0.5 ? MAT.aluminium() : MAT.graphite();
+        mesh = new THREE.Mesh(meshGeometry(m, m.geom_dataid[g], rid, rid === 'panda'), mat); own = false;
       } else if (body === objBody) {               // the free object: render its exact collision shapes
         if (type === 6) {
           const head = g !== ep.firstObjGeom;

@@ -1,6 +1,6 @@
 // Live K2 Horizon from the browser (static hosting): the same request griplab_k2.py / server.py send.
 // The key is entered by the visitor, kept in memory only and sent only to the K2 endpoint over HTTPS.
-import { PARAM_KEYS, paramBounds, GRIP_FORCE_MAX, OPENING_MAX, LIFT_HEIGHT } from '../sim/griplab_sim.mjs';
+import { PARAM_KEYS, paramBounds, ROBOTS } from '../sim/griplab_sim.mjs';
 
 export const K2_MODEL = 'IFM/K2-Horizon-375B-A23B';
 export const K2_URL = 'https://api.ifm.ai/v1/chat/completions';
@@ -9,8 +9,9 @@ const SUCCESS_RULE = 'SUCCESS = the object is carried to the target pad and held
   + 'slip through the pads < 2 cm, and every finger contact force <= the object\'s max_safe_force_n '
   + '(30 ms low-pass contact sensor read from mjData.efc_force).';
 
-export const SYSTEM_PROMPT = 'You are an expert robot manipulation and rigid-body contact-mechanics engineer. '
-  + 'A grasp policy was transferred from a different source gripper to an I2RT YAM 6-DoF arm and FAILED inside a '
+const ARM_PHRASE = { yam: 'an I2RT YAM 6-DoF arm', panda: 'a Franka Emika Panda 7-DoF arm with the Franka Hand' };
+export const systemPrompt = (robot = 'yam') => 'You are an expert robot manipulation and rigid-body contact-mechanics engineer. '
+  + `A grasp policy was transferred from a different source gripper to ${ARM_PHRASE[robot]} and FAILED inside a `
   + 'real MuJoCo rigid-body simulation. You receive the object specification, the robot/gripper specification, '
   + 'the naive transferred grasp parameters and the failed MuJoCo telemetry (failure code, physical detail, '
   + 'contact forces, tilt, slip). Diagnose the physical root cause with numbers and return repaired grasp '
@@ -23,6 +24,7 @@ export const SYSTEM_PROMPT = 'You are an expert robot manipulation and rigid-bod
   + '- changes_summary: array of 2-5 short strings, one per parameter change and why\n'
   + '- repaired_params: object with numeric keys grasp_offset_x_m, grasp_height_m, grip_force_n, '
   + 'lift_accel_mps2, pregrasp_opening_m (all inside parameter_bounds)';
+export const SYSTEM_PROMPT = systemPrompt('yam');
 
 const PARAM_DOC = {
   grasp_offset_x_m: "where the finger pads close along the object's long (x) axis, relative to the object's geometric centre",
@@ -39,21 +41,35 @@ const MECHANICS_NOTES = 'Steady squeeze: each finger presses with about grip_for
   + 'pads must resist with torsional friction, which is small. '
   + 'The plates must clear the object while descending: pregrasp_opening_m must exceed the object width. '
   + 'Fragile objects fail as soon as either finger force exceeds max_safe_force_n.';
+const PALM_NOTE = ' The palm starts palm_above_grasp_height_m above the grasp height: if grasp_height_m plus that clearance '
+  + "is below the object's top, the palm strikes the object while descending.";
+const mechanicsNotes = (robot) => MECHANICS_NOTES + (robot === 'panda' ? PALM_NOTE : '');
+
+// Mirror of griplab_k2.ROBOT_PAYLOAD: what K2 is told about each robot.
+const ROBOT_PAYLOAD = {
+  yam: { arm: "I2RT YAM 6-DoF, top-down grasp, fingers close along the object's y axis",
+    gripper_max_force_n: ROBOTS.yam.gripForceMax, gripper_max_opening_m: ROBOTS.yam.openingMax,
+    plate_tips_below_grasp_height_m: ROBOTS.yam.tipsBelow, lift_height_m: 0.15 },
+  panda: { arm: "Franka Emika Panda 7-DoF with the Franka Hand, top-down grasp, fingers close along the object's y axis",
+    gripper_max_force_n: ROBOTS.panda.gripForceMax, gripper_max_opening_m: ROBOTS.panda.openingMax,
+    fingertip_pad_size_m: 0.017, fingertips_below_grasp_height_m: ROBOTS.panda.tipsBelow,
+    palm_above_grasp_height_m: ROBOTS.panda.palmAbove, lift_height_m: 0.15 },
+};
 
 const TELEMETRY_KEYS = ['max_finger_contact_force_left_n', 'max_finger_contact_force_right_n',
-  'max_finger_contact_force_before_closing_n', 'max_tilt_before_grasp_deg',
+  'max_finger_contact_force_before_closing_n', 'max_palm_contact_force_before_closing_n', 'max_tilt_before_grasp_deg',
   'max_shift_before_grasp_m', 'max_tilt_during_lift_deg', 'object_rise_m',
   'slip_through_pads_m', 'tilt_deg', 'sim_time_s'];
 
 // Mirror of griplab_k2.build_repair_messages (the test-suite checks they produce the same payload).
 export function buildRepairMessages(c, failed, previous) {
+  const robot = c.robot || 'yam';
+  if (!ROBOT_PAYLOAD[robot]) throw new Error(`unknown robot ${robot}`);
   const tel = failed.telemetry || {};
   const payload = {
     scenario: c.title || 'custom object',
     object: c.object,
-    robot: { arm: "I2RT YAM 6-DoF, top-down grasp, fingers close along the object's y axis",
-      gripper_max_force_n: GRIP_FORCE_MAX, gripper_max_opening_m: OPENING_MAX,
-      plate_tips_below_grasp_height_m: 0.023, lift_height_m: LIFT_HEIGHT },
+    robot: ROBOT_PAYLOAD[robot],
     naive_params: Object.fromEntries(PARAM_KEYS.map((k) => [k, c.naive_params[k]])),
     mujoco_failure: {
       code: failed.failure, detail: failed.detail, phase: failed.phase_end, time_s: failed.t_end,
@@ -61,12 +77,12 @@ export function buildRepairMessages(c, failed, previous) {
       if_execution_continued: failed.after_failure_if_execution_continued || {},
     },
     success_rule: SUCCESS_RULE,
-    mechanics_notes: MECHANICS_NOTES,
+    mechanics_notes: mechanicsNotes(robot),
     parameter_meaning: PARAM_DOC,
-    parameter_bounds: c.param_bounds || paramBounds(c.object),
+    parameter_bounds: c.param_bounds || paramBounds(c.object, robot),
   };
   if (previous && previous.length) payload.previous_repairs_that_still_failed_in_mujoco = previous;
-  return [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: JSON.stringify(payload, null, 1) }];
+  return [{ role: 'system', content: systemPrompt(robot) }, { role: 'user', content: JSON.stringify(payload, null, 1) }];
 }
 
 export function buildRequestBody(messages) {
@@ -125,7 +141,7 @@ export async function callK2Direct(key, c, failed, previous, { signal } = {}) {
     const choice = (data.choices || [])[0] || {}, msg = choice.message || {};
     if (choice.finish_reason !== 'stop') continue;
     const parsed = parseK2Content(msg.content);
-    const { params, clamped } = coerceParams(parsed.repaired_params, c.param_bounds || paramBounds(c.object));
+    const { params, clamped } = coerceParams(parsed.repaired_params, c.param_bounds || paramBounds(c.object, c.robot || 'yam'));
     const idx = String(msg.content || '').indexOf('{');
     return {
       diagnosis: String(parsed.diagnosis || ''), changes_summary: (parsed.changes_summary || []).map(String).slice(0, 8),

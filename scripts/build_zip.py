@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build dist/griplab-showcase.zip: the full runnable project (static page + MuJoCo WASM + YAM assets +
+"""Build dist/griplab-showcase.zip: the full runnable project (static page + MuJoCo WASM + YAM and Panda assets +
 recorded K2 runs + server), checked for secrets, external CDN references and banned terms."""
 from __future__ import annotations
 
@@ -16,17 +16,18 @@ from secret_scan import scan_text  # noqa: E402
 
 INCLUDE = [
     "index.html", "README.md", "SUBMISSION.md", "server.py", "griplab_k2.py",
-    "app", "sim", "vendor", "assets/yam", "data/griplab_runs.json",
-    "scripts/run_k2_benchmarks.py", "scripts/secret_scan.py", "scripts/make_yam_griplab.py", "scripts/build_zip.py",
+    "app", "sim", "vendor", "assets/yam", "assets/panda", "data/griplab_runs.json",
+    "scripts/run_k2_benchmarks.py", "scripts/secret_scan.py", "scripts/make_yam_griplab.py", "scripts/make_panda_griplab.py",
+    "scripts/build_zip.py",
     "tests/test_griplab.py",
 ]
 OUT = ROOT / "dist" / "griplab-showcase.zip"
-MAX_BYTES = 15 * 1024 * 1024
+MAX_BYTES = 18 * 1024 * 1024
 TEXT = {".html", ".js", ".mjs", ".py", ".md", ".json", ".xml", ".txt", ""}
 WEB = {".html", ".mjs"}
 EXTERNAL = re.compile(r"""(?:src|href)\s*=\s*["']\s*(?:https?:)?//|import\s*\(?\s*["']https?://|from\s+["']https?://|url\(\s*["']?https?://""", re.I)
 # Confidential project names, base64-encoded so they never appear in plain text.
-BANNED = tuple(base64.b64decode(b).decode() for b in ('cHJlc3RlZXI=', 'dW1pLXRyYW5zZmVy', 'dW1pX3RyYW5zZmVy'))
+BANNED = tuple(base64.b64decode(b).decode() for b in ('cHJlc3RlZXI=', 'dW1pLXRyYW5zZmVy', 'dW1pX3RyYW5zZmVy', 'Y3Jvc3MtZ3JpcHBlcg=='))
 
 
 def files():
@@ -82,7 +83,7 @@ def main() -> int:
         n = len(z.namelist())
     size = OUT.stat().st_size
     if size > MAX_BYTES:
-        print(f"zip is {size:,} bytes > 15 MB", file=sys.stderr)
+        print(f"zip is {size:,} bytes > 18 MB", file=sys.stderr)
         return 1
     print(f"wrote {OUT.relative_to(ROOT)} ({size / 1e6:.2f} MB, {n} files) — 0 secrets, 0 CDN references")
     return 0
