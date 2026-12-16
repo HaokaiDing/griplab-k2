@@ -14,7 +14,7 @@ Each grasp is planned with damped-least-squares IK and executed by the YAM's pos
 - A tall wet bottle is struck by fingertips opened too narrow.
 - A glass beaker is squeezed past its 12 N limit.
 
-Judges can orbit the scene and flip between the naive and the K2-repaired grasp. In Compare, they watch both simulations run side by side. In the Playground, they rewrite the object's MJCF (mass, friction, centre of mass, fragility) and ask live K2 to repair the new failure.
+Judges can orbit the scene and flip between the naive and the K2-repaired grasp. In Compare, they watch both simulations run side by side. In the Playground, they rewrite the object's MJCF (mass, friction, centre of mass, fragility) and repair the new failure. Without an API key, the Playground repairs custom objects with a built-in physics planner and verifies the result in MuJoCo (unmodified presets replay K2's recorded fix). Entering a K2 API key (sent straight from the browser to the K2 endpoint) or running locally via `server.py` with `K2_API_KEY` calls live K2 Horizon.
 
 ## 2. How it uses K2 Horizon
 
@@ -24,10 +24,10 @@ K2 handles the slow, causal part of the loop and never the 500 Hz contact loop.
 2. K2 returns a numeric diagnosis and five set-points: grasp offset, grasp height, grip force (written into the gripper's `forcerange`), lift acceleration and pregrasp opening.
 3. Those numbers are never trusted directly. The identical MuJoCo episode re-runs them, and any remaining failure goes back to K2.
 
-Benchmark results, all real and unedited K2 responses with response IDs, reasoning traces, latency and tokens:
+Benchmark results, all from real and unedited K2 responses. Response IDs, latencies, tokens and the rejected retries are logged in `data/griplab_runs.json`; the webpage surfaces each physical diagnosis and K2's reasoning:
 
 - **0/3 naive grasps hold; 3/3 K2 repairs hold in MuJoCo.**
-- Tool: K2 moved the grasp 4.5 cm onto the centre of mass. It tilts 1.1° instead of tumbling.
+- Tool: K2 moved the grasp 4.5 cm onto the centre of mass. It holds with 1.0° of tilt (1.1° peak during the lift) instead of tumbling.
 - Beaker: K2 cut the grip force from 35 N to 12 N. The peak finger force is 6.2 N against the 12 N limit, and the beaker still lifts 15 cm.
 - Accepted calls took 28–51 s. Five earlier replies hit the 8,000-token cap without `finish_reason: "stop"` and were rejected and retried (full raw logs in `data/griplab_runs.json`).
 

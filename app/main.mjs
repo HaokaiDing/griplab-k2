@@ -23,7 +23,7 @@ const FAIL_TEXT = {
   FORCE_LIMIT_EXCEEDED: 'Squeezed past the fragile limit',
   TIMEOUT: 'Grasp did not settle',
 };
-const FAIL_SHORT = { APPROACH_KNOCKOVER: 'Knocked over', SLIP_DROP: 'Slipped', TIP_TUMBLE: 'Tumbled', FORCE_LIMIT_EXCEEDED: 'Crushed', TIMEOUT: 'Timed out' };
+const FAIL_SHORT = { APPROACH_KNOCKOVER: 'Hit on approach', SLIP_DROP: 'Slipped', TIP_TUMBLE: 'Tumbled', FORCE_LIMIT_EXCEEDED: 'Crushed', TIMEOUT: 'Timed out' };
 const short = (r) => (r.success ? 'Holds' : FAIL_SHORT[r.failure] || 'Fails');
 // One-line, plain-language read of K2's recorded diagnosis for a case.
 function crispDiag(c) {
@@ -484,7 +484,13 @@ function initPlayground() {
   const evaluate = (id, obj, params) => G.runEpisodeAsync(mj, obj, params, { cancelled: () => !live(id) });
   const loadScene = (obj, params) => player.load(obj, params);
 
-  const naiveText = (r) => `<h4>${r.success ? 'This grasp still holds.' : 'The naive grasp fails.'}</h4>${verdict(r)}<p style="color:var(--ink2)">${r.success ? 'Lower the friction, shift the CoM or drop the fragile limit until it breaks.' : 'Now let K2 repair it.'}</p>`;
+  // What Repair will do right now: live K2 (server key or a typed key), K2's recorded fix (untouched preset), or the offline planner.
+  const liveK2 = () => (SERVER.ok && SERVER.key) || !!$('#pg-key').value.trim();
+  const isPreset = () => { const c = byId(st.id); return !!(c.k2 && sameObject(st.obj, c.object)); };
+  const nextStep = () => (liveK2() ? 'Now let K2 repair it.'
+    : isPreset() ? "Click Repair to replay K2's recorded fix, or enter a K2 key to run live."
+    : 'Click Repair to run the offline physics planner, or enter a K2 key for live K2.');
+  const naiveText = (r) => `<h4>${r.success ? 'This grasp still holds.' : 'The naive grasp fails.'}</h4>${verdict(r)}<p style="color:var(--ink2)"${r.success ? '' : ' id="pg-next"'}>${r.success ? 'Lower the friction, shift the CoM or drop the fragile limit until it breaks.' : esc(nextStep())}</p>`;
   const naiveResult = async (id) => {          // cached per object; recomputed only when the object changed
     const key = objKey();
     if (st.before && st.beforeKey === key) return st.before;
@@ -526,7 +532,7 @@ function initPlayground() {
   const diffTable = (naive, p, col) => `<div class="diff" style="background:var(--band)"><div class="diff-row diff-head"><span>Parameter</span><span class="nv">Naive</span><span class="kv">${col}</span></div>${Object.keys(PNAME).map((k) => { const a = naive[k], b = +p[k], ch = Math.abs(a - b) > 1e-9; return `<div class="diff-row"><span>${PNAME[k][0]}</span><span class="nv">${pv(k, a)}</span><span class="kv${ch ? ' ch' : ''}">${pv(k, b)}</span></div>`; }).join('')}</div>`;
   const showRepair = (obj, naive, res) => {
     loadScene(obj, res.params);
-    const a = res.after, head = res.title || (res.source === 'planner' ? 'Physics repair' : 'K2 repair');
+    const a = res.after, head = res.title || (res.source === 'planner' ? 'Physics repair' : res.source === 'recorded' ? 'K2 repair · recorded run' : 'K2 repair');
     const tag = res.impossible ? '<span class="bad-c">No safe grasp exists</span>' : a.success ? '<span class="ok-c">Holds</span>' : '<span class="bad-c">Still fails</span>';
     out.innerHTML = `<h4>${esc(head)} · ${tag}</h4>
       ${res.diag ? `<p>${esc(res.diag)}</p>` : ''}${diffTable(naive, res.params, res.source === 'planner' ? 'Repair' : 'K2')}${verdict(a)}
@@ -582,8 +588,10 @@ function initPlayground() {
         }
       } catch (e) {
         if (!live(id)) return null;
-        err = e.status === 401 || e.status === 403 ? 'the K2 key was rejected' : e.message || String(e);
-        if (e.status === 401 || e.status === 403 || e.name === 'TypeError') break;
+        err = e.status === 401 || e.status === 403 ? 'the K2 key was rejected'
+          : e.network || e.name === 'TypeError' ? 'the K2 key may be invalid, or the request was blocked before K2 answered'
+          : e.message || String(e);
+        if (e.status === 401 || e.status === 403 || e.network || e.name === 'TypeError') break;
         continue;
       }
       if (!live(id)) return null;
@@ -621,7 +629,7 @@ function initPlayground() {
         setHead('K2 is diagnosing the failure…');
         res = await liveRepair(id, obj, naive, before, key, setHead);
         if (!live(id)) return;
-        if (res && res.error) { note = `Live K2 unavailable (${res.error}) — showing the physics repair instead.`; res = null; }
+        if (res && res.error) { note = `Live K2 call failed: ${res.error}. Showing the offline repair instead.`; res = null; }
       }
       if (!res) {
         setHead('Planning a grasp from the physics…');
@@ -641,6 +649,7 @@ function initPlayground() {
     status.innerHTML = SERVER.ok && SERVER.key ? '<span class="k2dot on"></span>Live K2 ready'
       : typed ? '<span class="k2dot on"></span>Live K2 · your key stays in this tab'
       : '<span class="k2dot"></span>Offline physics repair · add a K2 key for live K2';
+    const next = $('#pg-next'); if (next) next.textContent = nextStep();
   };
   keyIn.addEventListener('input', setStatus);
   fetch('api/health', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((j) => { if (j && j.ok) Object.assign(SERVER, { ok: true, key: !!j.k2_key_available, model: j.model }); setStatus(); }).catch(() => setStatus());
@@ -669,7 +678,7 @@ function initTable() {
     ['Physics', 'Assumed to transfer', 'Real rigid-body contact, simulated live'],
     ['Off-centre weight', 'Tumbles in the fingers', 'Grip moved onto the centre of mass'],
     ['Fragile glass', 'Squeezed past its limit', 'Grip tuned between slip and crush'],
-    ['Tight clearance', 'Knocks the object over', 'Wider approach, new grasp height'],
+    ['Tight clearance', 'Fingertips land on the object', 'Wider approach, new grasp height'],
     ['Verification', 'None', 'Every fix re-run in the same physics'],
     ['Result', `${nNaivePass} of ${nCases} hold`, `${nRepaired} of ${nCases} hold`],
     ['Explainability', 'No diagnosis', 'A clear physical diagnosis'],
@@ -682,6 +691,7 @@ function initFAQ() {
     ['Is this real physics or an animation?', `<p>Real physics. MuJoCo — the simulator used across robotics research — runs right in this tab, 500 steps per simulated second. Every pose, contact and force arrow comes straight from the simulation.</p>`],
     ['How does K2 Horizon fix a failed grasp?', `<p>It reads what the simulation measured — contact force, tilt and slip — works out the physical cause, and returns a new grasp: position, height, grip force, lift speed and finger opening. The fix counts only once it holds in the same physics.</p>`],
     ['How is success judged?', `<p>The object must reach the target and stay there, tilt less than 15°, slip less than 2 cm, and never be squeezed past its fragile limit.</p>`],
+    ['If the offline planner can repair custom objects, what does K2 Horizon add?', `<p>The offline planner is a hand-derived closed-form model written for this one arm and these four object parameters: it can only solve the failures it was coded for. K2 Horizon gets no solver. It reads the raw MuJoCo failure telemetry — contact forces, tilt, slip, what happened before the fingers closed — reasons out the physical cause, and synthesises all five grasp parameters itself. Both are held to the same test: the grasp must hold when MuJoCo re-runs it.</p>`],
     ['Can I test my own object?', `<p>Yes. In the <a href="#playground">Playground</a>, change mass, friction, centre of mass or fragility, run the grasp, and let K2 repair it.</p>`],
   ];
   const list = $('#faq-list'); list.innerHTML = Q.map(([q, a]) => `<details><summary>${q}</summary><div class="ans">${a}</div></details>`).join('');

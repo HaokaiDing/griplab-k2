@@ -110,8 +110,16 @@ export async function callK2Direct(key, c, failed, previous, { signal } = {}) {
   const messages = buildRepairMessages(c, failed, previous);
   for (let attempt = 0; attempt < 2; attempt++) {
     const t0 = performance.now();
-    const r = await fetch(K2_URL, { method: 'POST', signal, cache: 'no-store', credentials: 'omit',
-      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(buildRequestBody(messages)) });
+    let r;
+    try {
+      r = await fetch(K2_URL, { method: 'POST', signal, cache: 'no-store', credentials: 'omit',
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(buildRequestBody(messages)) });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      // The browser hides the reason (an invalid key's 401 carries no CORS headers, so it surfaces as "Failed to fetch").
+      const ne = new Error('The K2 key may be invalid, or the request was blocked before K2 answered.');
+      ne.network = true; ne.cause = e; throw ne;
+    }
     if (!r.ok) { const e = new Error(`K2 HTTP ${r.status}`); e.status = r.status; throw e; }
     const data = await r.json();
     const choice = (data.choices || [])[0] || {}, msg = choice.message || {};

@@ -29,11 +29,11 @@ GitHub Pages / any static host: publish the folder as-is and open `index.html`. 
 
 | Scenario | Naive transfer in MuJoCo | K2 Horizon repair → MuJoCo |
 | --- | --- | --- |
-| Off-Center Weighted Tool (0.62 kg, μ 0.35, CoM +4.5 cm) | `TIP_TUMBLE` (rotates 15° in the fingers, 89° if execution continues) | grasp moved +4.5 cm onto the CoM, 30 N, 2.5 m/s² → holds, tilt 1.1° |
+| Off-Center Weighted Tool (0.62 kg, μ 0.35, CoM +4.5 cm) | `TIP_TUMBLE` (rotates 15° in the fingers, 89° if execution continues) | grasp moved +4.5 cm onto the CoM, 30 N, 2.5 m/s² → holds, tilt 1.0° at hold (1.1° peak) |
 | Tall Slippery Bottle (0.45 kg, μ 0.25, Ø 5 cm) | `APPROACH_KNOCKOVER` (4.5 cm opening lands on the 5 cm bottle) | 6 cm opening, 28 N, 0.5 m/s² → holds |
 | Fragile Glass Beaker (0.28 kg, limit 12 N) | `FORCE_LIMIT_EXCEEDED` (35 N squeeze, peaks at 17.8 N/finger) | 12 N grip, 1 m/s² → holds, peak 6.2 N |
 
-Result: 0/3 naive grasps hold and 3/3 K2 repairs hold in MuJoCo. The accepted K2 calls took 28–51 s and 4.6k–8.3k tokens each. 5 earlier replies were truncated at 8,000 tokens, rejected and retried; all of them are listed on the page. The browser and Node runs are bit-identical (checked by the tests).
+Result: 0/3 naive grasps hold and 3/3 K2 repairs hold in MuJoCo. The accepted K2 calls took 28–51 s and 4.6k–8.3k tokens each. 5 earlier replies were truncated at 8,000 tokens, rejected and retried. All 8 raw calls (3 accepted + 5 truncated retries, with response IDs, latencies, tokens and reasoning traces) are recorded in `data/griplab_runs.json`; the webpage shows the concise physical diagnosis and K2's expandable reasoning. The browser and Node runs are bit-identical (checked by the tests).
 
 ## Layout
 
@@ -50,7 +50,7 @@ Result: 0/3 naive grasps hold and 3/3 K2 repairs hold in MuJoCo. The accepted K2
 
 ## Keys and verification
 
-The K2 key is read at runtime from `K2_API_KEY`, a per-request `X-K2-Api-Key` header to the local proxy, the opt-in `--use-local-pi-key` flag (`~/.pi/agent/models.json`), or — on a static host — a key the visitor types into the Playground, which is sent only to the K2 endpoint. It stays in memory and is never logged or written anywhere.
+The K2 key is read at runtime from `K2_API_KEY`, a per-request `X-K2-Api-Key` header to the local proxy, or — on a static host — a key the visitor types into the Playground, which is sent only to the K2 endpoint. It stays in memory and is never logged or written anywhere.
 
 ```bash
 python3 scripts/run_k2_benchmarks.py     # live K2 + MuJoCo -> data/griplab_runs.json (needs node >= 18)
